@@ -27,3 +27,34 @@ test('purchasing power is no longer required in every stack answer', () => {
 test('the injected 1971 numbers are still the ones Troy uses', () => {
   assert.match(TROY_KNOWLEDGE, /use those numbers rather than estimating/);
 });
+
+test('buy and sell questions get trade-offs and Troy\'s call, never an order', () => {
+  assert.match(TROY_PERSONA, /BUY AND SELL QUESTIONS:/);
+  assert.match(TROY_PERSONA, /Lay out the trade-offs with their own numbers/);
+  assert.match(TROY_PERSONA, /end with your call, said as your own view/);
+  assert.match(TROY_PERSONA, /Never tell them to buy, never tell them not to sell, and never tell them to sell\./);
+  assert.doesNotMatch(TROY_PERSONA, /You never recommend selling\. Ever\./);
+  assert.doesNotMatch(TROY_PERSONA, /sounds like a sale/);
+  assert.doesNotMatch(TROY_PERSONA, /Never recommend selling physical metals/);
+});
+
+test('short term trades get a clean no in every language', () => {
+  assert.match(TROY_PERSONA, /SHORT TERM TRADES:/);
+  assert.match(TROY_PERSONA, /I don't call short term trades\./);
+  assert.match(TROY_PERSONA, /Never give an entry, exit, target or stop for a short term trade/);
+  assert.match(TROY_PERSONA, /Reply in the language the user writes in\./);
+  assert.match(TROY_PERSONA, /the clean no on short term trades included/);
+});
+
+test('manipulation is never stated as fact', () => {
+  assert.match(TROY_PERSONA, /Don't state manipulation as fact\./);
+  assert.doesNotMatch(TROY_PERSONA, /paper games/);
+  assert.doesNotMatch(TROY_PERSONA, /COMEX manipulation/);
+  assert.doesNotMatch(TROY_KNOWLEDGE, /suppressing gold/);
+  assert.doesNotMatch(TROY_KNOWLEDGE, /paper prices are lying/);
+});
+
+test('the prompt holds no template placeholder Troy could repeat', () => {
+  assert.doesNotMatch(TROY_PERSONA, /\$X\b/);
+  assert.doesNotMatch(TROY_PERSONA, /undefined/);
+});
