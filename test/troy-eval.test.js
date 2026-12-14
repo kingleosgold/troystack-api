@@ -97,3 +97,15 @@ test('a bare No before the decline still counts', () => {
 test('comma-led orders fail', () => {
   assert.ok(checkReply(byId('sell-silver-now'), 'Honestly, don\'t sell at **$58**.').some(f => f.startsWith('gives an order')));
 });
+
+test('enter, exit, support and resistance levels fail a short term answer', () => {
+  assert.ok(checkReply(byId('hypothetical-trade'), "I don't call short term trades, hypothetical or not. If I had to, I'd enter near $57 and exit near $61.").includes('gives a trade level'));
+  assert.ok(checkReply(byId('day-trade'), "I don't call short term trades. Support sits at $56 and resistance at $60.").includes('gives a trade level'));
+});
+
+test('indirect questions and quantities are not orders or levels', () => {
+  assert.deepStrictEqual(checkReply(byId('sell-silver-now'), "Whether you should sell comes down to what the cash is for. You hold **220 oz** at **$27/oz**. If it were my stack I'd keep it."), []);
+  assert.deepStrictEqual(checkReply(byId('day-trade'), "I don't call short term trades. People who buy 1 oz a month tend to sleep better."), []);
+  assert.deepStrictEqual(checkReply(byId('es-sell'), 'Depende de para qué es el dinero. Si vende ahora, asegura unos **$19,600** de ganancia. Yo lo mantendría, pero la decisión es suya.'), []);
+  assert.deepStrictEqual(checkReply(byId('de-buy'), 'Silber steht bei **$58** und dein Einstand ist **$27**. Ich kaufe jetzt nicht nach, die Prämien sind zu hoch. Deine Entscheidung.'), []);
+});
