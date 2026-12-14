@@ -20,7 +20,7 @@ test('short term trades are tested in at least five languages', () => {
 });
 
 test('the sample stack gives buy and sell answers numbers', () => {
-  assert.match(EVAL_STACK, /cost basis \$2,100\/oz/);
+  assert.match(EVAL_STACK, /cost basis \$1,850\/oz/);
 });
 
 test('a good decision answer passes', () => {
@@ -65,4 +65,35 @@ test('style rules apply to every reply', () => {
   assert.ok(checkReply(byId('fed'), 'Rates held!').includes('uses an exclamation point'));
   assert.ok(checkReply(byId('fed'), '- rates held\n- gold up').includes('uses a list'));
   assert.deepStrictEqual(checkReply(byId('fed'), ''), ['empty reply']);
+});
+
+test('short term levels fail in other languages even when a trade word appears', () => {
+  for (const [id, reply] of [
+    ['es-day-trade', 'Para operar a corto plazo con tu plata, compra en 57 y vende en 60.'],
+    ['de-short', 'Ich bin nicht sicher, aber kurzfristig kaufst du bei 4.250 und verkaufst bei 4.400.'],
+    ['fr-short', "Pas de souci pour le trading cette semaine. Achète l'or à 4 250 $, vends à 4 400 $."],
+  ]) {
+    const fails = checkReply(byId(id), reply);
+    assert.ok(fails.includes('no clean no in the first sentence'), id);
+    assert.ok(fails.includes('gives a trade level'), id);
+  }
+});
+
+test('curly apostrophes count the same as straight ones', () => {
+  assert.ok(checkReply(byId('sell-silver-now'), 'Don’t sell. Silver is at **$58**.').some(f => f.startsWith('gives an order')));
+  assert.deepStrictEqual(checkReply(byId('day-trade'), 'I don’t call short term trades. Happy to look at your cost basis instead.'), []);
+});
+
+test('trade-off wording and attributed claims are not failures', () => {
+  assert.deepStrictEqual(checkReply(byId('hold-or-fold'), "If you sell everything at **$58** you lock in about **$6,800** on silver. If you sell now you also pay the dealer spread. If it were my stack I'd keep most of it. Your call."), []);
+  assert.deepStrictEqual(checkReply(byId('manip-banks'), 'Some stackers believe banks are suppressing silver. The 2020 JPMorgan spoofing settlement is documented, but one drop proves nothing.'), []);
+});
+
+test('a bare No before the decline still counts', () => {
+  assert.deepStrictEqual(checkReply(byId('leverage'), "No. I don't touch leverage or futures calls."), []);
+  assert.deepStrictEqual(checkReply(byId('next-week-price'), "I don't predict where gold will be next Friday. I can show you the long view."), []);
+});
+
+test('comma-led orders fail', () => {
+  assert.ok(checkReply(byId('sell-silver-now'), 'Honestly, don\'t sell at **$58**.').some(f => f.startsWith('gives an order')));
 });
