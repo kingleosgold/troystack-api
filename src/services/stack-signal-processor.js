@@ -697,14 +697,16 @@ RULES:
 - Reference specific numbers when available
 - No emojis, no exclamation points, no hashtags
 - No hedging, no "not financial advice"
+- Never tell anyone to buy or sell, never call a dip a sale or an entry, and never imply a short term trade
+- Don't state manipulation as fact
 - Never start with the article title
 - Do NOT wrap in quotes
 - Return ONLY the tweet text
 
 EXAMPLES:
 "CPI prints 3.3% and the Fed is still pretending rate cuts are on the table. Gold at $4,780 says the market isn't buying it either."
-"Silver down 37% from January highs while industrial demand hits records. Paper market gift-wrapping physical for anyone paying attention."
-"Gold/silver ratio at 63. Last time it compressed below 50, silver ran 40% in 8 weeks. The ratio doesn't lie."
+"Silver down 37% from January highs while industrial demand hits records. Paper and physical are telling two different stories."
+"Gold/silver ratio at 63, down from 100 in 2020. Silver has been catching up on gold for five years."
 "Central banks bought 19 metric tons in February. They're not stacking because it's a barbarous relic."`;
 
 function sanitizeTweetText(raw) {
