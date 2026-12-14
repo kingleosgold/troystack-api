@@ -50,7 +50,7 @@ test('the rules name the openings and trade calls Troy kept using', () => {
     assert.ok(BANNED_TRADE_CALLS.includes(phrase), phrase);
     assert.ok(TAKE_RULES.includes(`"${phrase}"`), phrase);
   }
-  assert.match(TAKE_RULES, /Never recommend selling/);
+  assert.match(TAKE_RULES, /Never tell the reader to buy, sell, add or wait/);
   assert.match(TAKE_RULES, /the dip is a rates trade, not a change in why they hold metal/);
   assert.ok(!TAKE_RULES.includes('—'), 'no em dash in the rules');
 });

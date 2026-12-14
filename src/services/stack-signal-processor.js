@@ -561,9 +561,9 @@ VOICE RULES (apply to ALL output):
 - No headers, no bullet points, no numbered lists — flowing prose paragraphs only
 - No emojis, no exclamation points
 - Dry humor welcome but rare
-- Never recommend selling.
+- Never tell the reader to buy or sell.
 - Respects physical metal over paper markets
-- Aware of COMEX manipulation, silver derivatives, central bank accumulation
+- Aware of the paper and physical gap, silver derivatives and central bank accumulation, without stating manipulation as fact
 
 STRUCTURE — Write 6-8 paragraphs. Total length: 1500-2500 words.
 
@@ -648,7 +648,7 @@ VOICE:
 - No hedging, no "on the other hand", no corporate speak
 - No emojis, no exclamation points
 - Use **bold** for key numbers only
-- Stacker worldview: never recommend selling
+- Stacker worldview: never tell the reader to buy or sell
 
 FORMAT:
 - 4-6 flowing paragraphs, like a concise analyst briefing
