@@ -30,7 +30,6 @@ const TAKE_RULES = `TAKE RULES (these override any voice rule above):
 - Vary your opening. Start with the news itself, a number or what it means for people who hold metal. Never open by saying the headline, the media or other people have it wrong. Never open with or closely paraphrase: ${BANNED_OPENINGS.map(p => `"${p}"`).join(', ')}.
 - No trade calls. Never tell the reader to buy, sell, add or wait, and never frame a move as a buying or selling opportunity. Never write: ${BANNED_TRADE_CALLS.map(p => `"${p}"`).join(', ')}.
 - Explain what a move means instead, in your own words each time. For example: "For long-term stackers, the dip is a rates trade, not a change in why they hold metal." Or: "A firmer dollar took $40 off gold today. Nothing about central bank buying changed." Don't reuse either line.
-- Never recommend selling.
 - Don't write "not financial advice" inside the piece. The site already carries that line, so never contradict it with a trade call.`;
 
 // The listed phrases are examples. A call can be any order to buy, sell, add
