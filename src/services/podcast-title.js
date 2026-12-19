@@ -152,10 +152,25 @@ function sourceText(article) {
 
 // Move words that read as a change in dollars when a $ amount follows
 // them straight away.
-const MOVE_THEN_DOLLARS = /\b(?:drops?|falls?|slips?|slides?|dips?|sinks?|tumbles?|plunges?|sheds?|loses?|gains?|rises?|climbs?|jumps?|rall(?:y|ies)|surges?|soars?|adds?|rebounds?|bounces?|retreats?|eases?|edges?(?: (?:up|down|higher|lower))?|spikes?|pops?|leaps?|advances?|declines?)\s+\$(\d[\d,]*(?:\.\d+)?)/gi;
+const MOVE_THEN_DOLLARS = new RegExp(
+  '\\b(?:'
+  + [
+    'drops?', 'falls?', 'slips?', 'slides?', 'dips?', 'sinks?', 'tumbles?', 'plunges?',
+    'plummets?', 'slumps?', 'dives?', 'tanks?', 'sags?', 'skids?', 'craters?', 'crashes',
+    'sheds?', 'loses?', 'pares?', 'retreats?', 'eases?', 'softens?', 'weakens?', 'declines?',
+    'gains?', 'rises?', 'climbs?', 'jumps?', 'rall(?:y|ies)', 'surges?', 'soars?', 'adds?',
+    'rebounds?', 'bounces?', 'spikes?', 'pops?', 'leaps?', 'advances?', 'firms?', 'rockets?',
+    'pulls? back', 'gives? (?:up|back)', 'edges?(?: (?:up|down|higher|lower))?',
+    'up', 'down', 'off', 'higher', 'lower',
+  ].join('|')
+  + ')\\s+\\$(\\d[\\d,]*(?:\\.\\d+)?)',
+  'gi',
+);
 
 // The gold and silver levels stored on the article, every way a headline
 // writes them: gold to the cent and in whole dollars, silver to the cent.
+// Silver isn't checked in whole dollars, since a real gold move of $43
+// would collide with silver at $43.14.
 function priceLevels(article) {
   const out = [];
   const gold = Number(article && article.gold_price_at_publish);
