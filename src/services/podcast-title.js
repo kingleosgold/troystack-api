@@ -150,9 +150,24 @@ function sourceText(article) {
   return [article.troy_one_liner || '', body, prices.join(' ')].join('\n');
 }
 
+// Move words that read as a change in dollars when a $ amount follows
+// them straight away.
+const MOVE_THEN_DOLLARS = /\b(?:drops?|falls?|slips?|slides?|dips?|sinks?|tumbles?|plunges?|sheds?|loses?|gains?|rises?|climbs?|jumps?|rall(?:y|ies)|surges?|soars?|adds?|rebounds?|bounces?|retreats?|eases?|edges?(?: (?:up|down|higher|lower))?|spikes?|pops?|leaps?|advances?|declines?)\s+\$(\d[\d,]*(?:\.\d+)?)/gi;
+
+// The gold and silver levels stored on the article, every way a headline
+// writes them: gold to the cent and in whole dollars, silver to the cent.
+function priceLevels(article) {
+  const out = [];
+  const gold = Number(article && article.gold_price_at_publish);
+  const silver = Number(article && article.silver_price_at_publish);
+  if (gold > 0) out.push(Number(gold.toFixed(2)), Math.round(gold));
+  if (silver > 0) out.push(Number(silver.toFixed(2)));
+  return out;
+}
+
 // The rules a headline (the title without its date) has to meet. Returns
 // the broken ones, empty when the headline is good.
-function headlineProblems(headline, source, suffix) {
+function headlineProblems(headline, source, suffix, article = {}) {
   const problems = [];
   const h = String(headline || '').trim();
   if (!h) return ['empty'];
@@ -202,6 +217,16 @@ function headlineProblems(headline, source, suffix) {
     ...(/\bopportunit(?:y|ies)\b(?!\s+costs?\b)|\b(?:chance|window|gift)s? for (?:stackers|buyers|holders|investors)\b|\bentry points?\b|\ba (?:bargain|steal)\b/i.test(h) ? ['a move called an opportunity'] : []),
   ];
   if (breaks.length) problems.push(`trade call ${[...new Set(breaks)].join(', ')}`);
+  // A move word right before the day's own price reads as the size of the
+  // move: "Gold Drops $3,677.90" says gold fell by $3,677.90 when that's
+  // where it closed. The price needs to, at, near or a side word between
+  // ("Drops to $3,677.90", "Slips Below $4,000"). A real move in dollars the
+  // notes give ("Gold Gains $40") is still fine, since only the stored gold
+  // and silver prices count.
+  for (const m of h.matchAll(MOVE_THEN_DOLLARS)) {
+    const v = Number(m[1].replace(/,/g, ''));
+    if (priceLevels(article).some((p) => p === v)) problems.push(`price read as a move: ${m[0]}`);
+  }
   const supported = numbersIn(source);
   for (const n of numbersIn(h, { rounding: false })) {
     const ok = supported.some((s) => s.kind === n.kind && s.value === n.value)
@@ -228,7 +253,7 @@ const SYSTEM_PROMPT = `You write the episode title for The Stack Signal, a daily
 
 Shape: {Subject} {Verb} {Key Level} {as|on|while} {Driver}
 - Subject: what the notes lead with, like Gold, Silver, Central Banks, Inflation or COMEX.
-- Verb: one plain present-tense move word, like Holds, Slips, Slides, Jumps, Tests, Drops, Rebounds or Breaks.
+- Verb: one plain present-tense move word, like Holds, Slips, Slides, Jumps, Tests, Drops, Rebounds or Breaks. A move word takes to, near, below or above before the price, so "Drops to $4,057", never "Drops $4,057", which reads as falling by that much.
 - Key Level: one price copied from the notes. Gold in whole dollars with a comma ($4,057), silver to the cent ($53.77), or a round level the notes name (Above $4,000, Under $55).
 - Driver: the single biggest reason in the notes, three to six words.
 - Title Case. At most 58 characters. No date, no year and no show name, since the date is added after you.
@@ -278,7 +303,7 @@ async function buildEpisodeTitle(article, { generate = geminiHeadline } = {}) {
     try {
       const raw = await generate(article, { retryNote: attempt ? problems.join('; ') : undefined });
       const headline = toTitleCase(String(raw || '').split('|')[0].replace(/\s+/g, ' ').trim().replace(/[.,;:]+$/, ''));
-      problems = headlineProblems(headline, source, suffix);
+      problems = headlineProblems(headline, source, suffix, article);
       if (!problems.length) return { title: `${headline}${suffix}`, source: 'generated', problems: [] };
     } catch (err) {
       problems = [`provider error: ${err.message}`];
