@@ -231,6 +231,8 @@ test('on a trading day the reading is the live cache, whatever Friday left', asy
   assert.strictEqual(snap.marketsClosed, false);
   assert.strictEqual(snap.source, 'static-fallback');
   assert.notDeepStrictEqual(snap.prices, FRIDAY.prices);
+  // The visitor route reads this snapshot, so it carries the spike guard's flag.
+  assert.strictEqual(snap.spikeRejected, false);
 });
 
 test('price reads that arrive together share one live fetch', async (t) => {
@@ -273,7 +275,7 @@ function stallingDb(hangOnRead = 1) {
   const logged = [];
   let reads = 0;
   const query = {
-    select: () => query, gte: () => query, lte: () => query, order: () => query, limit: () => query,
+    select: () => query, gte: () => query, lte: () => query, lt: () => query, order: () => query, limit: () => query,
     single: () => {
       reads += 1;
       if (reads !== hangOnRead) return Promise.resolve({ data: null, error: null });
@@ -287,7 +289,7 @@ function stallingDb(hangOnRead = 1) {
 }
 
 test('a replaced fetch that finishes late leaves the newer prices alone', async (t) => {
-  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-10-09T21:30:00Z') }); // Friday, 5:30 PM in New York
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-10-09T20:30:00Z') }); // Friday, 4:30 PM in New York
   const quotes = { 'GC=F': 5140.5, 'SI=F': 86.9, 'PL=F': 2160, 'PA=F': 1775 };
   const db = stallingDb();
   const fetcher = loadWith('services/price-fetcher', { supabase: db, axios: fakeAxios(quotes) });
@@ -305,8 +307,123 @@ test('a replaced fetch that finishes late leaves the newer prices alone', async 
   db.release();
   await slow;
   assert.strictEqual(fetcher.getCachedPrices().gold, 5160.25, 'the cache keeps the newer price');
+  t.mock.timers.tick(60 * 60 * 1000); // 5:30 PM, markets closed
   assert.strictEqual(fetcher.getPriceSnapshot().prices.gold, 5160.25, 'so does the Friday close');
   assert.deepStrictEqual(db.logged.map((row) => row.gold_price), [5160.25], 'only the newer price went to price_log');
+});
+
+test('a 4:59 PM Friday reading whose fetch finishes after 5 is logged at 4:59 and kept as the close', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-10-09T20:59:50Z') }); // Friday, 4:59:50 PM in New York
+  const quotes = { 'GC=F': 5140.5, 'SI=F': 86.9, 'PL=F': 2160, 'PA=F': 1775 };
+  const db = stallingDb();
+  const fetcher = loadWith('services/price-fetcher', { supabase: db, axios: fakeAxios(quotes) });
+
+  // The prices are read before 5, then the read of yesterday's prices runs past it.
+  const fetch = fetcher.fetchLiveSpotPrices();
+  await db.stalled;
+  t.mock.timers.setTime(Date.parse('2026-10-09T21:00:20Z')); // 5:00:20 PM, markets closed
+  db.release();
+  await fetch;
+
+  assert.deepStrictEqual(db.logged.map((row) => [row.timestamp, row.gold_price]), [['2026-10-09T20:59:50.000Z', 5140.5]],
+    'the row is stamped with the time the prices were read');
+  t.mock.timers.setTime(Date.parse('2026-10-09T21:30:00Z')); // 5:30 PM
+  const snap = fetcher.getPriceSnapshot();
+  assert.strictEqual(snap.source, 'yahoo_finance (friday-close)');
+  assert.strictEqual(snap.prices.gold, 5140.5, 'and the reading is saved as the Friday close');
+  assert.strictEqual(snap.quotedAt, '2026-10-09T20:59:50.000Z', 'quoted at the time it was read, as the widget shows it');
+});
+
+test('over the weekend /v1/prices dates a stalled 4:59 PM close by its reading, not by when its fetch finished', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-10-09T20:59:50Z') }); // Friday, 4:59:50 PM in New York
+  const db = stallingDb();
+  const fetcher = loadWith('services/price-fetcher', { supabase: db, axios: fakeAxios({ ...FRIDAY_QUOTES }) });
+  const fetch = fetcher.fetchLiveSpotPrices();
+  await db.stalled;
+  t.mock.timers.setTime(Date.parse('2026-10-09T21:00:20Z')); // 5:00:20 PM
+  db.release();
+  await fetch;
+
+  t.mock.timers.setTime(Date.parse('2026-10-10T16:00:00Z')); // Saturday noon
+  const weekend = await fetcher.getSpotPrices();
+  assert.strictEqual(weekend.source, 'yahoo_finance (friday-close)');
+  assert.strictEqual(weekend.timestamp, '2026-10-09T20:59:50.000Z');
+  assert.strictEqual(weekend.quotedAt, '2026-10-09T20:59:50.000Z');
+});
+
+test('a stored close from before quotedAt was kept still dates the weekend by its timestamp', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-10-10T16:00:00Z') }); // Saturday noon in New York
+  const legacy = { prices: FRIDAY.prices, change: FRIDAY.change, source: 'yahoo_finance', timestamp: '2026-10-09T20:58:00.000Z' };
+  const fetcher = loadWith('services/price-fetcher', { supabase: chainable(legacy), axios: offline });
+  await fetcher.initPriceFetcher();
+  const weekend = await fetcher.getSpotPrices();
+  assert.strictEqual(weekend.timestamp, '2026-10-09T20:58:00.000Z');
+  assert.strictEqual(weekend.quotedAt, '2026-10-09T20:58:00.000Z', 'a live close saved before quotedAt was kept was read when it was saved');
+});
+
+test('a stored fallback close from before quotedAt was kept answers quotedAt null over the weekend', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-10-10T16:00:00Z') }); // Saturday noon in New York
+  const legacy = { prices: FRIDAY.prices, change: FRIDAY.change, source: 'cached-fallback', timestamp: '2026-10-09T20:45:00.000Z' };
+  const fetcher = loadWith('services/price-fetcher', { supabase: chainable(legacy), axios: offline });
+  await fetcher.initPriceFetcher();
+  const weekend = await fetcher.getSpotPrices();
+  assert.strictEqual(weekend.source, 'cached-fallback (friday-close)');
+  assert.strictEqual(weekend.timestamp, '2026-10-09T20:45:00.000Z');
+  assert.strictEqual(weekend.quotedAt, null, 'when a fallback close was last read live is unknown');
+});
+
+test('a stored fallback close with no live read keeps its own timestamp over the weekend', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-10-10T16:00:00Z') }); // Saturday noon in New York
+  const stored = { prices: FRIDAY.prices, change: FRIDAY.change, source: 'cached-fallback', quotedAt: null, timestamp: '2026-10-09T20:45:00.000Z', savedAt: '2026-10-09T20:45:00.000Z' };
+  const fetcher = loadWith('services/price-fetcher', { supabase: chainable(stored), axios: offline });
+  await fetcher.initPriceFetcher();
+  const weekend = await fetcher.getSpotPrices();
+  assert.strictEqual(weekend.source, 'cached-fallback (friday-close)');
+  assert.strictEqual(weekend.timestamp, '2026-10-09T20:45:00.000Z');
+  assert.strictEqual(weekend.quotedAt, null);
+});
+
+test('a 4:59 PM Friday fetch replaced while it stalls leaves the close and price_log to the newer one', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-10-09T20:59:00Z') }); // Friday, 4:59 PM in New York
+  const quotes = { ...FRIDAY_QUOTES };
+  const db = stallingDb();
+  const fetcher = loadWith('services/price-fetcher', { supabase: db, axios: fakeAxios(quotes) });
+  const slow = fetcher.fetchLiveSpotPrices();
+  await db.stalled;
+
+  // 31 seconds on, still before 5, a newer fetch reads $4,305.
+  quotes['GC=F'] = 4305;
+  t.mock.timers.tick(31 * 1000);
+  await fetcher.fetchLiveSpotPrices();
+
+  // The stalled one comes back after 5.
+  t.mock.timers.setTime(Date.parse('2026-10-09T21:00:10Z'));
+  db.release();
+  await slow;
+  await settle();
+
+  assert.deepStrictEqual(db.logged.map((row) => [row.timestamp, row.gold_price]), [['2026-10-09T20:59:31.000Z', 4305]]);
+  t.mock.timers.setTime(Date.parse('2026-10-09T21:30:00Z'));
+  const close = await fetcher.getSpotPrices();
+  assert.strictEqual(close.prices.gold, 4305);
+  assert.strictEqual(close.timestamp, '2026-10-09T20:59:31.000Z');
+});
+
+test('a Friday reading at 5:00:05 PM logs nothing and leaves the 4:59 close', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-10-09T20:59:00Z') }); // Friday, 4:59 PM in New York
+  const quotes = { ...FRIDAY_QUOTES };
+  const db = stallingDb(0);
+  const fetcher = loadWith('services/price-fetcher', { supabase: db, axios: fakeAxios(quotes) });
+  await fetcher.fetchLiveSpotPrices();
+
+  quotes['GC=F'] = 4330;
+  t.mock.timers.setTime(Date.parse('2026-10-09T21:00:05Z')); // 5:00:05 PM
+  await fetcher.fetchLiveSpotPrices();
+
+  assert.deepStrictEqual(db.logged.map((row) => row.gold_price), [4300], 'only the 4:59 reading is logged');
+  const close = await fetcher.getSpotPrices();
+  assert.strictEqual(close.prices.gold, 4300, 'and it stays the close');
+  assert.strictEqual(close.timestamp, '2026-10-09T20:59:00.000Z');
 });
 
 // Lets waiting promise callbacks run without moving the mocked clock.
@@ -410,7 +527,7 @@ function fridayCloseDb(stored = null) {
     from(table) {
       let kind = table === 'app_state' ? 'close' : 'yesterday';
       const q = {
-        select: () => q, eq: () => q, gte: () => q, lte: () => q, order: () => q, limit: () => q,
+        select: () => q, eq: () => q, gte: () => q, lte: () => q, lt: () => q, order: () => q, limit: () => q,
         gt: () => { kind = 'ptpd'; return q; },
         single: () => {
           const answer = table === 'app_state' && stored ? { data: { value: stored }, error: null } : missing;
@@ -503,8 +620,9 @@ const STORED_AT_3PM = {
 };
 
 test('a startup read of the Friday close that comes back late keeps a newer close saved since', async (t) => {
-  // Friday, 5:30 PM in New York, right after a restart.
-  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse('2026-10-09T21:30:00Z') });
+  // Friday, 4:30 PM in New York, right after a restart. Fetches save the
+  // close until 5 PM and not after.
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse('2026-10-09T20:30:00Z') });
   const db = fridayCloseDb(STORED_AT_3PM);
   const fetcher = loadWith('services/price-fetcher', { supabase: db, axios: fakeAxios({ ...FRIDAY_QUOTES, 'GC=F': 4310 }) });
 
@@ -518,6 +636,7 @@ test('a startup read of the Friday close that comes back late keeps a newer clos
   // its next read here, before its own fetch saves another close.
   releaseLoad();
   await settle();
+  t.mock.timers.setTime(Date.parse('2026-10-09T21:30:00Z')); // 5:30 PM, markets closed
   assert.strictEqual(fetcher.getPriceSnapshot().prices.gold, 4310, 'the close saved since startup is newer, so it stays');
 
   releasePtPd();
@@ -679,4 +798,294 @@ test('when MetalPriceAPI stands in for Yahoo, a metal it leaves out is marked as
   const snap = fetcher.getPriceSnapshot();
   assert.strictEqual(snap.source, 'metalpriceapi');
   assert.deepStrictEqual(snap.live, { gold: true, silver: true, platinum: false, palladium: true });
+});
+
+// ---------- the spike guard on a fresh start ----------
+
+// A database whose read of the last trading day's prices gives `lastDay` (or
+// nothing), and which keeps every row written to price_log.
+function lastDayDb(lastDay) {
+  const logged = [];
+  const query = {
+    select: () => query, gte: () => query, lte: () => query, lt: () => query, order: () => query, limit: () => query, eq: () => query,
+    single: () => Promise.resolve(lastDay ? { data: lastDay, error: null } : { data: null, error: { message: 'no rows' } }),
+    maybeSingle: () => Promise.resolve({ data: null, error: null }),
+    insert: (row) => { logged.push(row); return Promise.resolve({ error: null }); },
+    upsert: () => Promise.resolve({ error: null }),
+  };
+  return { logged, from: () => query };
+}
+
+test("the first live price after a start isn't measured against the built-in prices", async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-10-08T16:00:00Z') }); // Thursday
+  // Built-in gold is $5,150 and silver $87, so these read 23.5% and 42.8% off them.
+  const db = lastDayDb(null);
+  const fetcher = loadWith('services/price-fetcher', { supabase: db, axios: fakeAxios({ 'GC=F': 3939, 'SI=F': 49.8, 'PL=F': 1550, 'PA=F': 1100 }) });
+  await fetcher.fetchLiveSpotPrices();
+  await settle();
+  assert.strictEqual(fetcher.getPriceSnapshot().spikeRejected, false, 'Troy is told the price is confirmed');
+  assert.deepStrictEqual(db.logged.map((row) => row.gold_price), [3939], 'the reading goes to price_log');
+});
+
+test('on a fresh start the spike guard measures against the last trading day', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-10-08T16:00:00Z') }); // Thursday
+  const lastDay = { gold_price: 4000, silver_price: 50, platinum_price: 1550, palladium_price: 1100 };
+
+  // Within 10% of Wednesday's close, so it's logged.
+  const calm = lastDayDb(lastDay);
+  const ok = loadWith('services/price-fetcher', { supabase: calm, axios: fakeAxios({ 'GC=F': 4100, 'SI=F': 51, 'PL=F': 1560, 'PA=F': 1110 }) });
+  await ok.fetchLiveSpotPrices();
+  await settle();
+  assert.strictEqual(ok.getPriceSnapshot().spikeRejected, false);
+  assert.deepStrictEqual(calm.logged.map((row) => row.gold_price), [4100]);
+
+  // Silver 20% over Wednesday's close is still a spike.
+  const jumpy = lastDayDb(lastDay);
+  const spiked = loadWith('services/price-fetcher', { supabase: jumpy, axios: fakeAxios({ 'GC=F': 4010, 'SI=F': 60, 'PL=F': 1560, 'PA=F': 1110 }) });
+  await spiked.fetchLiveSpotPrices();
+  await settle();
+  assert.strictEqual(spiked.getPriceSnapshot().spikeRejected, true);
+  assert.deepStrictEqual(jumpy.logged, [], 'nothing goes to price_log');
+});
+
+test('after a live reading the spike guard measures against it', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-10-08T16:00:00Z') }); // Thursday
+  const quotes = { 'GC=F': 4000, 'SI=F': 50, 'PL=F': 1550, 'PA=F': 1100 };
+  const db = lastDayDb(null);
+  const fetcher = loadWith('services/price-fetcher', { supabase: db, axios: fakeAxios(quotes) });
+  await fetcher.fetchLiveSpotPrices();
+
+  // Two minutes on, gold reads 15% higher.
+  t.mock.timers.tick(2 * 60 * 1000);
+  quotes['GC=F'] = 4600;
+  await fetcher.fetchLiveSpotPrices();
+  await settle();
+  assert.strictEqual(fetcher.getPriceSnapshot().spikeRejected, true);
+  assert.deepStrictEqual(db.logged.map((row) => row.gold_price), [4000], 'only the first reading was logged');
+});
+
+// ---------- the previous day's prices ----------
+
+// Answers each fetch from `state.quotes`, or fails every source when it's null.
+function switchableAxios(state) {
+  return {
+    get: async (url) => {
+      if (!state.quotes) throw new Error('offline');
+      return fakeAxios(state.quotes).get(url);
+    },
+  };
+}
+
+// A price_log that keeps what's written to it and answers a day's read with
+// that day's newest row, like the real query. `rows` seeds it.
+function priceLogDb(rows = []) {
+  const logged = [...rows];
+  let reads = 0;
+  const query = () => {
+    let from = '';
+    let to = '';
+    let toOpen = false;
+    const q = {
+      select: () => q, order: () => q, limit: () => q, eq: () => q,
+      gte: (_col, v) => { from = v; return q; },
+      lte: (_col, v) => { to = v; toOpen = false; return q; },
+      lt: (_col, v) => { to = v; toOpen = true; return q; },
+      single: () => {
+        reads += 1;
+        const day = logged.filter((r) => r.timestamp >= from && (toOpen ? r.timestamp < to : r.timestamp <= to))
+          .sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+        return Promise.resolve(day.length ? { data: day[0], error: null } : { data: null, error: { message: 'no rows' } });
+      },
+      maybeSingle: () => Promise.resolve({ data: null, error: null }),
+      insert: (row) => { logged.push(row); return Promise.resolve({ error: null }); },
+      upsert: () => Promise.resolve({ error: null }),
+    };
+    return q;
+  };
+  return { logged, reads: () => reads, from: query };
+}
+
+const row = (timestamp, gold, silver) => ({ timestamp, gold_price: gold, silver_price: silver, platinum_price: 1550, palladium_price: 1100 });
+
+test("built-in prices from a start with every source down aren't the next day's reference", async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-10-08T16:00:00Z') }); // Thursday
+  const state = { quotes: null };
+  const db = priceLogDb();
+  const fetcher = loadWith('services/price-fetcher', { supabase: db, axios: switchableAxios(state) });
+  await fetcher.fetchLiveSpotPrices();
+  assert.strictEqual(fetcher.getPriceSnapshot().source, 'static-fallback');
+
+  // Friday, and the sources are back. Nothing for Thursday is in price_log.
+  t.mock.timers.setTime(Date.parse('2026-10-09T14:00:00Z'));
+  state.quotes = { 'GC=F': 3939, 'SI=F': 49.8, 'PL=F': 1550, 'PA=F': 1100 };
+  await fetcher.fetchLiveSpotPrices();
+  await settle();
+  const snap = fetcher.getPriceSnapshot();
+  assert.strictEqual(snap.change.source, 'unavailable', 'no move measured against $5,150');
+  assert.deepStrictEqual(snap.change.gold, {});
+  assert.strictEqual(snap.spikeRejected, false, 'the spike guard skips the check too');
+  assert.deepStrictEqual(db.logged.map((r) => r.gold_price), [3939]);
+});
+
+test("each fetch of a day measures against the last trading day's last logged price", async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-10-08T14:00:00Z') }); // Thursday
+  const db = priceLogDb([row('2026-10-07T15:00:00.000Z', 3880, 48), row('2026-10-07T21:00:00.000Z', 3900, 48.5)]);
+  const state = { quotes: { 'GC=F': 3990, 'SI=F': 49.5, 'PL=F': 1550, 'PA=F': 1100 } };
+  const fetcher = loadWith('services/price-fetcher', { supabase: db, axios: switchableAxios(state) });
+
+  // Two Thursday readings, a minute apart, both against Wednesday's last row.
+  await fetcher.fetchLiveSpotPrices();
+  await settle();
+  assert.strictEqual(fetcher.getPriceSnapshot().change.gold.prevClose, 3900);
+  t.mock.timers.tick(2 * 60 * 1000);
+  state.quotes = { 'GC=F': 4000, 'SI=F': 50, 'PL=F': 1550, 'PA=F': 1100 };
+  await fetcher.fetchLiveSpotPrices();
+  await settle();
+  assert.strictEqual(fetcher.getPriceSnapshot().change.gold.prevClose, 3900);
+  assert.strictEqual(db.reads(), 1, "Wednesday's row is read once and kept");
+
+  // Friday measures against Thursday's last reading, not its first or Wednesday's.
+  t.mock.timers.setTime(Date.parse('2026-10-09T14:00:00Z'));
+  state.quotes = { 'GC=F': 4040, 'SI=F': 50.5, 'PL=F': 1550, 'PA=F': 1100 };
+  await fetcher.fetchLiveSpotPrices();
+  const { change } = fetcher.getPriceSnapshot();
+  assert.strictEqual(change.source, 'calculated');
+  assert.strictEqual(change.gold.prevClose, 4000);
+  assert.strictEqual(change.gold.percent, 1);
+  assert.strictEqual(change.silver.prevClose, 50);
+});
+
+test("a cached reading at the start of a day isn't that day's reference", async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-10-07T16:00:00Z') }); // Wednesday
+  const state = { quotes: { 'GC=F': 3900, 'SI=F': 48, 'PL=F': 1550, 'PA=F': 1100 } };
+  const fetcher = loadWith('services/price-fetcher', { supabase: priceLogDb(), axios: switchableAxios(state) });
+  await fetcher.fetchLiveSpotPrices();
+
+  // Thursday's first fetch fails and serves Wednesday's price from the cache.
+  t.mock.timers.setTime(Date.parse('2026-10-08T14:00:00Z'));
+  state.quotes = null;
+  await fetcher.fetchLiveSpotPrices();
+  assert.strictEqual(fetcher.getPriceSnapshot().source, 'cached-fallback');
+
+  // Then Thursday reads live.
+  t.mock.timers.tick(2 * 60 * 60 * 1000);
+  state.quotes = { 'GC=F': 4000, 'SI=F': 50, 'PL=F': 1550, 'PA=F': 1100 };
+  await fetcher.fetchLiveSpotPrices();
+  await settle();
+
+  // Friday measures against Thursday's live price, not Wednesday's.
+  t.mock.timers.setTime(Date.parse('2026-10-09T14:00:00Z'));
+  state.quotes = { 'GC=F': 4040, 'SI=F': 50.5, 'PL=F': 1550, 'PA=F': 1100 };
+  await fetcher.fetchLiveSpotPrices();
+  assert.strictEqual(fetcher.getPriceSnapshot().change.gold.prevClose, 4000);
+});
+
+test("a reading the spike guard rejects isn't the next day's reference", async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-10-08T14:00:00Z') }); // Thursday
+  const db = priceLogDb([row('2026-10-07T21:00:00.000Z', 4000, 50)]);
+  const state = { quotes: { 'GC=F': 4000, 'SI=F': 50, 'PL=F': 1550, 'PA=F': 1100 } };
+  const fetcher = loadWith('services/price-fetcher', { supabase: db, axios: switchableAxios(state) });
+  await fetcher.fetchLiveSpotPrices();
+  await settle();
+
+  // Thursday's last reading is a bad gold tick, 15% over the one before.
+  t.mock.timers.tick(2 * 60 * 1000);
+  state.quotes = { 'GC=F': 4600, 'SI=F': 50, 'PL=F': 1550, 'PA=F': 1100 };
+  await fetcher.fetchLiveSpotPrices();
+  await settle();
+  assert.strictEqual(fetcher.getPriceSnapshot().spikeRejected, true);
+
+  // Friday measures against Thursday's last good reading, not the tick.
+  t.mock.timers.setTime(Date.parse('2026-10-09T14:00:00Z'));
+  state.quotes = { 'GC=F': 4040, 'SI=F': 50, 'PL=F': 1550, 'PA=F': 1100 };
+  await fetcher.fetchLiveSpotPrices();
+  assert.strictEqual(fetcher.getPriceSnapshot().change.gold.prevClose, 4000);
+});
+
+// ---------- the session a day's change measures from ----------
+
+test('the reference session ends at 6 PM in New York, skips weekends and follows daylight time', () => {
+  const { getReferenceSession } = loadWith('services/price-fetcher', { supabase: priceLogDb(), axios: fakeAxios({}) });
+  const at = (iso) => getReferenceSession(Date.parse(iso));
+  const cases = [
+    // Tuesday morning measures from Monday's session, which opened Sunday evening.
+    ['2026-11-10T15:00:00Z', '2026-11-09', '2026-11-08T23:00:00.000Z', '2026-11-09T23:00:00.000Z'],
+    // In the hour after the 5 PM settle it's still Monday's.
+    ['2026-11-10T22:30:00Z', '2026-11-09', '2026-11-08T23:00:00.000Z', '2026-11-09T23:00:00.000Z'],
+    // Once Wednesday's session opens at 6 PM, Tuesday's is the reference.
+    ['2026-11-10T23:30:00Z', '2026-11-10', '2026-11-09T23:00:00.000Z', '2026-11-10T23:00:00.000Z'],
+    // Friday after the close, Saturday and Sunday afternoon keep Friday's move.
+    ['2026-11-13T23:30:00Z', '2026-11-12', '2026-11-11T23:00:00.000Z', '2026-11-12T23:00:00.000Z'],
+    ['2026-11-14T15:00:00Z', '2026-11-12', '2026-11-11T23:00:00.000Z', '2026-11-12T23:00:00.000Z'],
+    ['2026-11-15T22:00:00Z', '2026-11-12', '2026-11-11T23:00:00.000Z', '2026-11-12T23:00:00.000Z'],
+    // Sunday evening's open and Monday measure from Friday's session.
+    ['2026-11-15T23:30:00Z', '2026-11-13', '2026-11-12T23:00:00.000Z', '2026-11-13T23:00:00.000Z'],
+    ['2026-11-16T14:00:00Z', '2026-11-13', '2026-11-12T23:00:00.000Z', '2026-11-13T23:00:00.000Z'],
+    // Daylight time puts 6 PM at 22:00 UTC.
+    ['2026-10-08T14:00:00Z', '2026-10-07', '2026-10-06T22:00:00.000Z', '2026-10-07T22:00:00.000Z'],
+    // Across the November change, Friday's session was on daylight time and Monday's isn't.
+    ['2026-11-02T15:00:00Z', '2026-10-30', '2026-10-29T22:00:00.000Z', '2026-10-30T22:00:00.000Z'],
+    ['2026-11-03T15:00:00Z', '2026-11-02', '2026-11-01T23:00:00.000Z', '2026-11-02T23:00:00.000Z'],
+    // And across the March change the other way.
+    ['2026-03-09T15:00:00Z', '2026-03-06', '2026-03-05T23:00:00.000Z', '2026-03-06T23:00:00.000Z'],
+    ['2026-03-10T15:00:00Z', '2026-03-09', '2026-03-08T22:00:00.000Z', '2026-03-09T22:00:00.000Z'],
+    // A month boundary.
+    ['2026-12-01T15:00:00Z', '2026-11-30', '2026-11-29T23:00:00.000Z', '2026-11-30T23:00:00.000Z'],
+  ];
+  for (const [now, date, start, end] of cases) {
+    assert.deepStrictEqual(at(now), { date, start, end }, now);
+  }
+});
+
+test("a move after the settle counts toward the next day, not the one it followed", async (t) => {
+  // Thursday's session closes at 5 PM EST, 22:00 UTC, and the next opens at 23:00 UTC.
+  const db = priceLogDb([
+    row('2026-11-12T21:55:00.000Z', 3881.4, 49.94),
+    row('2026-11-12T22:55:00.000Z', 3881.7, 49.96), // the halt hour holds the close
+    row('2026-11-12T23:55:00.000Z', 3882.9, 50.0), // Friday's session
+  ]);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-13T15:00:00Z') }); // Friday, 10 AM in New York
+  const state = { quotes: { 'GC=F': 3900, 'SI=F': 50, 'PL=F': 1550, 'PA=F': 1100 } };
+  const fetcher = loadWith('services/price-fetcher', { supabase: db, axios: switchableAxios(state) });
+  await fetcher.fetchLiveSpotPrices();
+  await settle();
+  const { change } = fetcher.getPriceSnapshot();
+  assert.strictEqual(change.gold.prevClose, 3881.7);
+  assert.strictEqual(change.silver.prevClose, 49.96);
+});
+
+test("a session with nothing logged leaves the change unavailable, not measured from an older one", async (t) => {
+  const db = priceLogDb([row('2026-11-11T21:00:00.000Z', 3850, 49)]); // Wednesday only
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-13T15:00:00Z') }); // Friday
+  const state = { quotes: { 'GC=F': 3900, 'SI=F': 50, 'PL=F': 1550, 'PA=F': 1100 } };
+  const fetcher = loadWith('services/price-fetcher', { supabase: db, axios: switchableAxios(state) });
+  await fetcher.fetchLiveSpotPrices();
+  await settle();
+  assert.strictEqual(fetcher.getPriceSnapshot().change.source, 'unavailable');
+});
+
+test('a fetch after the Friday close keeps the close and logs nothing', async (t) => {
+  // Friday 4:30 PM in New York saves the close, then a deploy at 7 PM fetches again.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-10-09T20:30:00Z') });
+  const quotes = { 'GC=F': 5140.5, 'SI=F': 86.9, 'PL=F': 2160, 'PA=F': 1775 };
+  const db = stallingDb(0);
+  const fetcher = loadWith('services/price-fetcher', { supabase: db, axios: fakeAxios(quotes) });
+  await fetcher.fetchLiveSpotPrices();
+  assert.deepStrictEqual(db.logged.map((row) => row.gold_price), [5140.5]);
+
+  quotes['GC=F'] = 5170;
+  t.mock.timers.tick(2.5 * 60 * 60 * 1000);
+  await fetcher.fetchLiveSpotPrices();
+  assert.strictEqual(fetcher.getPriceSnapshot().prices.gold, 5140.5, 'the Friday close stays the 4:30 reading');
+  assert.strictEqual((await fetcher.getSpotPrices()).prices.gold, 5140.5, 'and /v1/prices serves it');
+  assert.deepStrictEqual(db.logged.map((row) => row.gold_price), [5140.5], 'nothing is logged while closed');
+});
+
+test('a Saturday fetch logs nothing to price_log', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-10-10T16:00:00Z') }); // Saturday noon in New York
+  const quotes = { 'GC=F': 5140.5, 'SI=F': 86.9, 'PL=F': 2160, 'PA=F': 1775 };
+  const db = stallingDb(0);
+  const fetcher = loadWith('services/price-fetcher', { supabase: db, axios: fakeAxios(quotes) });
+  await fetcher.fetchLiveSpotPrices();
+  assert.deepStrictEqual(db.logged, []);
 });

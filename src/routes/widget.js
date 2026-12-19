@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const supabase = require('../lib/supabase');
+const { getYesterdayPrices } = require('../services/price-fetcher');
 
 // ============================================
 // Shared: filter out market-closed rows
@@ -27,6 +28,22 @@ function isDuringMarketClose(isoTimestamp) {
     (day === 0 && hour < 18) ||     // Sunday before 6PM ET
     (day === 5 && hour >= 17)       // Friday at/after 5PM ET
   );
+}
+
+/**
+ * When the weekend close began, Friday 5 PM ET, if `nowMs` falls in it, or
+ * null on a trading hour. Rows logged after it (a deploy over the weekend
+ * reads and logs a price) aren't Friday's close, so the widget reads before
+ * it and shows what /v1/prices shows. ET is a whole number of hours off UTC,
+ * so the close starts on a UTC hour.
+ */
+const HOUR_MS = 60 * 60 * 1000;
+
+function weekendCloseStart(nowMs) {
+  if (!isDuringMarketClose(new Date(nowMs).toISOString())) return null;
+  let t = Math.floor(nowMs / HOUR_MS) * HOUR_MS;
+  while (isDuringMarketClose(new Date(t - HOUR_MS).toISOString())) t -= HOUR_MS;
+  return new Date(t).toISOString();
 }
 
 /**
@@ -122,30 +139,62 @@ async function getTradingRows(points = 96) {
 // GET /v1/widget-data — Widget display data with sparklines
 router.get('/widget-data', async (req, res) => {
   try {
-    // Get latest price
-    const { data: latest, error: latestErr } = await supabase
-      .from('price_log')
-      .select('timestamp, gold_price, silver_price, platinum_price, palladium_price')
-      .order('timestamp', { ascending: false })
-      .limit(1)
-      .single();
+    // Get latest price. Over the weekend that's Friday's last reading, and
+    // when nothing was logged before the close, the newest row there is.
+    const closedSince = weekendCloseStart(Date.now());
+    const readLatest = (before) => {
+      let q = supabase
+        .from('price_log')
+        .select('timestamp, gold_price, silver_price, platinum_price, palladium_price');
+      if (before) q = q.lt('timestamp', before);
+      return q.order('timestamp', { ascending: false }).limit(1).single();
+    };
+    let { data: latest, error: latestErr } = await readLatest(closedSince);
+    if (closedSince && latestErr && latestErr.code === 'PGRST116') {
+      ({ data: latest, error: latestErr } = await readLatest(null));
+    }
 
     if (latestErr) throw latestErr;
 
-    // Get price from ~24h of trading ago for change calculation
-    const yesterday = new Date(latest.timestamp);
-    yesterday.setDate(yesterday.getDate() - 1);
+    // price-fetcher logs a metal it has no price for as null, so a missing
+    // metal shows its newest logged price instead of a blank. Its change
+    // still reads zero, since that price may be older than the reference.
+    // maybeSingle answers a metal never logged with a price as no rows and
+    // no error, so a real error is logged and the metal shows null.
+    const missing = { gold_price: false, silver_price: false, platinum_price: false, palladium_price: false };
+    const shown = { ...latest };
+    const lastKnown = Promise.all(PRICE_COLS.map(async (col) => {
+      if (latest[col] > 0) return;
+      missing[col] = true;
+      let q = supabase
+        .from('price_log')
+        .select(`timestamp, ${col}`)
+        .gt(col, 0);
+      if (closedSince && Date.parse(latest.timestamp) < Date.parse(closedSince)) q = q.lt('timestamp', closedSince);
+      const { data, error } = await q
+        .order('timestamp', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (error) console.error(`Widget last-known ${col} lookup error:`, error);
+      shown[col] = data && data[col] > 0 ? data[col] : null;
+    }));
 
-    const { data: prev } = await supabase
-      .from('price_log')
-      .select('gold_price, silver_price, platinum_price, palladium_price')
-      .lte('timestamp', yesterday.toISOString())
-      .order('timestamp', { ascending: false })
-      .limit(1)
-      .single();
-
-    // Get last 24h of trading data (skips weekends)
-    const sparklineData = await getTradingRows(96);
+    // The change measures from the same reference as /v1/prices, the last
+    // reading of the previous futures session, so the widget and the app
+    // show the same move. The reference, the last-known lookups and the
+    // last 24h of trading data (weekends skipped) are read together.
+    // lastKnown resolves to nothing, it only fills `shown` and `missing`.
+    const [reference, sparklineData] = await Promise.all([
+      getYesterdayPrices(),
+      getTradingRows(96),
+      lastKnown,
+    ]);
+    const prev = reference && {
+      gold_price: reference.gold,
+      silver_price: reference.silver,
+      platinum_price: reference.platinum,
+      palladium_price: reference.palladium,
+    };
 
     // Sample down to ~24 points
     const sample = (arr, col, targetPoints = 24) => {
@@ -160,28 +209,34 @@ router.get('/widget-data', async (req, res) => {
       return result;
     };
 
+    // A missing price on either side reads as no change. A null current
+    // price would otherwise compute as a 100% drop.
     const calcChange = (current, previous) => {
+      if (!(current > 0)) return { amount: 0, percent: 0, prevClose: previous || null };
       if (!previous) return { amount: 0, percent: 0, prevClose: current };
       const amount = Math.round((current - previous) * 100) / 100;
       const percent = Math.round(((current - previous) / previous) * 10000) / 100;
       return { amount, percent, prevClose: previous };
     };
 
+    const change = (col, prevCol) => (missing[col]
+      ? { amount: 0, percent: 0, prevClose: prevCol || shown[col] || null }
+      : calcChange(latest[col], prevCol));
+    const gold = change('gold_price', prev?.gold_price);
+    const silver = change('silver_price', prev?.silver_price);
+    const platinum = change('platinum_price', prev?.platinum_price);
+    const palladium = change('palladium_price', prev?.palladium_price);
+
     res.json({
       success: true,
       metals: [
-        { symbol: 'Au', price: latest.gold_price, change_pct: calcChange(latest.gold_price, prev?.gold_price).percent, sparkline: sample(sparklineData, 'gold_price') },
-        { symbol: 'Ag', price: latest.silver_price, change_pct: calcChange(latest.silver_price, prev?.silver_price).percent, sparkline: sample(sparklineData, 'silver_price') },
-        { symbol: 'Pt', price: latest.platinum_price, change_pct: calcChange(latest.platinum_price, prev?.platinum_price).percent, sparkline: sample(sparklineData, 'platinum_price') },
-        { symbol: 'Pd', price: latest.palladium_price, change_pct: calcChange(latest.palladium_price, prev?.palladium_price).percent, sparkline: sample(sparklineData, 'palladium_price') },
+        { symbol: 'Au', price: shown.gold_price, change_pct: gold.percent, sparkline: sample(sparklineData, 'gold_price') },
+        { symbol: 'Ag', price: shown.silver_price, change_pct: silver.percent, sparkline: sample(sparklineData, 'silver_price') },
+        { symbol: 'Pt', price: shown.platinum_price, change_pct: platinum.percent, sparkline: sample(sparklineData, 'platinum_price') },
+        { symbol: 'Pd', price: shown.palladium_price, change_pct: palladium.percent, sparkline: sample(sparklineData, 'palladium_price') },
       ],
       timestamp: latest.timestamp,
-      change: {
-        gold: calcChange(latest.gold_price, prev?.gold_price),
-        silver: calcChange(latest.silver_price, prev?.silver_price),
-        platinum: calcChange(latest.platinum_price, prev?.platinum_price),
-        palladium: calcChange(latest.palladium_price, prev?.palladium_price),
-      },
+      change: { gold, silver, platinum, palladium },
     });
   } catch (err) {
     console.error('Widget data error:', err);

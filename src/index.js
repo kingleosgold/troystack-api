@@ -31,6 +31,7 @@ const { createTroyAskRouter } = require('./routes/troy-ask');
 const { sharedMarketBlock } = require('./services/troy-context');
 const troyLlm = require('./services/troy-llm');
 const { getTopIntelligence } = require('./services/intelligence-scraper');
+const { flashModel, proModel } = require('./services/gemini-models');
 const stackSignalRouter = require('./routes/stack-signal');
 const socialRouter = require('./routes/social');
 const dealerPricesRouter = require('./routes/dealerPrices');
@@ -57,13 +58,16 @@ app.use(helmet({
 }));
 
 // ============================================================
-// CORS — locked to troystack.ai + stacktrackergold.com domains
+// CORS — locked to troystack.com, troystack.ai + stacktrackergold.com domains
 // LLM discovery endpoints allow all origins
 // ============================================================
 const ALLOWED_ORIGINS = [
   'https://stacktrackergold.com',
   'https://app.stacktrackergold.com',
   'https://www.stacktrackergold.com',
+  'https://troystack.com',
+  'https://www.troystack.com',
+  'https://app.troystack.com',
   'https://troystack.ai',
   'https://www.troystack.ai',
   'http://localhost:5173',
@@ -71,7 +75,7 @@ const ALLOWED_ORIGINS = [
 ];
 
 // Vercel previews of the web app, so a pull request's preview reads the API
-// the way troystack.ai does. Scoped to the troystack-webapp project.
+// the way troystack.com does. Scoped to the troystack-webapp project.
 const PREVIEW_ORIGIN = /^https:\/\/troystack-webapp-[a-z0-9-]+-jon-5842s-projects\.vercel\.app$/;
 
 const corsOptions = {
@@ -225,12 +229,12 @@ app.use('/v1/min-version', minVersionRouter);
 // routers so nothing there answers it first.
 app.post('/v1/troy/report', publicLimiter, createTroyReportHandler({ supabase: supabaseClient }));
 
-// Funnel counts from troystack.ai's Gold page (see routes/funnel.js).
+// Funnel counts from troystack.com's Gold page (see routes/funnel.js).
 const { createFunnelHandler, funnelLimiter } = require('./routes/funnel');
 app.post('/v1/funnel', publicLimiter, funnelLimiter, createFunnelHandler({ supabase: supabaseClient }));
 app.use('/v1/account', publicLimiter, createAccountRouter({ supabase: supabaseClient, stripe: stripeClient }));
 
-// Troy for visitors on troystack.ai who haven't signed in: capped per
+// Troy for visitors on troystack.com who haven't signed in: capped per
 // visitor and by a daily budget (see routes/troy-ask.js)
 app.use('/v1/troy', publicLimiter, createTroyAskRouter({
   llm: troyLlm,
@@ -296,7 +300,7 @@ app.get('/', (req, res) => {
     name: 'TroyStack API',
     version: '3.0.1',
     description: 'AI-powered precious metals portfolio tracking and market intelligence',
-    docs: 'https://troystack.ai/developers',
+    docs: 'https://troystack.com/developers',
     mcp: 'https://api.troystack.ai/.well-known/mcp.json',
     openapi: 'https://api.troystack.ai/openapi.json',
     llms: 'https://api.troystack.ai/llms.txt',
@@ -377,24 +381,36 @@ app.use((err, req, res, next) => {
 app.listen(PORT, () => {
   console.log(`\n🪙 TroyStack API running on port ${PORT}`);
   console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-  console.log('🧠 Gemini:', process.env.GEMINI_API_KEY ? 'ENABLED' : 'DISABLED');
+  console.log('🧠 Gemini:', process.env.GEMINI_API_KEY ? `ENABLED, flash ${flashModel()}, pro ${proModel()}` : 'DISABLED');
   console.log('💳 Stripe:', process.env.STRIPE_SECRET_KEY ? 'ENABLED' : 'DISABLED');
-  console.log('🔒 CORS: Locked to troystack.ai + stacktrackergold.com domains');
+  console.log('🔒 CORS: Locked to troystack.com, troystack.ai + stacktrackergold.com domains');
   console.log('⚡ Rate Limits: Public 100/min, Auth 30/min, Dev tier-based');
+
+  // Troy's price history reads all of price_log, longer than a question
+  // waits, so it starts now and the first question after a deploy has it.
+  sharedMarketBlock().catch((err) => console.log(`[Troy Context] Warm-up failed: ${err.message}`));
 
   // ── Intelligence cron: daily at 6:30 AM EST (11:30 UTC) ──
   if (process.env.GEMINI_API_KEY) {
     cron.schedule('30 11 * * *', async () => {
       console.log(`\n🧠 [Intelligence Cron] Triggered at ${new Date().toISOString()}`);
       try {
-        const { runIntelligenceGeneration } = require('./routes/intelligence');
-        const result = await runIntelligenceGeneration();
-        console.log(`🧠 [Intelligence Cron] Done: ${result.briefsInserted} briefs, ${result.vaultInserted}/4 vault`);
+        // One run a day across restarts and replicas, with one retry when
+        // it couldn't run. See services/intelligence-catchup.js.
+        await require('./services/intelligence-catchup').runCronOncePerDay();
       } catch (err) {
         console.error(`🧠 [Intelligence Cron] Failed:`, err.message);
       }
     }, { timezone: 'UTC' });
     console.log('🧠 [Intelligence Cron] Scheduled: daily at 6:30 AM EST (11:30 UTC)');
+
+    // A restart after 11:30 UTC on a day with no briefs runs the generation
+    // once. See services/intelligence-catchup.js.
+    try {
+      require('./services/intelligence-catchup').scheduleIntelligenceCatchUp();
+    } catch (err) {
+      console.log(`🧠 [Intelligence Catch-up] not scheduled: ${err.message}`);
+    }
 
     // ── Daily Brief cron: 6:35 AM EST (11:35 UTC) ──
     cron.schedule('35 11 * * *', async () => {

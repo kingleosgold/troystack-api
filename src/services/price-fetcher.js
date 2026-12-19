@@ -28,8 +28,8 @@ let spotPriceCache = {
 };
 
 let fridayCloseData = null;
+// The last trading day's prices from price_log, kept for the day they're for.
 let previousDayPrices = { gold: 0, silver: 0, platinum: 0, palladium: 0, date: null };
-let lastSavedDate = null;
 
 // ============================================
 // MARKET HOURS DETECTION
@@ -47,9 +47,9 @@ const marketFmt = new Intl.DateTimeFormat('en-US', {
   hourCycle: 'h23',
 });
 
-function areMarketsClosed() {
+function areMarketsClosed(at = new Date()) {
   const parts = {};
-  for (const p of marketFmt.formatToParts(new Date())) {
+  for (const p of marketFmt.formatToParts(at)) {
     parts[p.type] = p.value;
   }
 
@@ -65,49 +65,105 @@ function areMarketsClosed() {
 }
 
 // ============================================
-// LAST TRADING DAY
+// THE SESSION A DAY'S CHANGE MEASURES FROM
 // ============================================
 
-/**
- * Get the last trading day (skips weekends).
- * Monday → Friday, Sunday → Friday, otherwise → yesterday.
- */
-function getLastTradingDay() {
-  const today = new Date();
-  let daysBack = 1;
-  if (today.getDay() === 0) daysBack = 2;       // Sunday → Friday
-  else if (today.getDay() === 1) daysBack = 3;  // Monday → Friday
+// Metals futures trade from 6 PM ET to 5 PM ET the next day, Sunday evening
+// through Friday. A day's change measures from the last reading of the
+// session before the current one, so a move after the 5 PM settle counts
+// toward the next day, the way quote screens show it. It used to measure from
+// the last reading of the prior UTC day, which ran an hour or two into the
+// next session.
+const SESSION_START_HOUR_ET = 18;
 
-  const lastTrading = new Date(today);
-  lastTrading.setDate(today.getDate() - daysBack);
-  return lastTrading.toISOString().split('T')[0];
+const etDateFmt = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  year: 'numeric', month: 'numeric', day: 'numeric',
+  hour: 'numeric', minute: 'numeric', second: 'numeric',
+  hourCycle: 'h23',
+});
+
+function etParts(ms) {
+  const parts = {};
+  for (const p of etDateFmt.formatToParts(new Date(ms))) parts[p.type] = p.value;
+  return {
+    year: Number(parts.year), month: Number(parts.month), day: Number(parts.day),
+    hour: Number(parts.hour), minute: Number(parts.minute), second: Number(parts.second),
+  };
+}
+
+// The UTC time of a wall-clock time in New York. `day` can run past the end
+// of the month, and Date.UTC carries it over.
+function etWallToUtc(year, month, day, hour) {
+  const wall = Date.UTC(year, month - 1, day, hour);
+  let guess = wall + 5 * 3600 * 1000;
+  for (let i = 0; i < 2; i += 1) {
+    const p = etParts(guess);
+    const seen = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+    guess += wall - seen;
+  }
+  return guess;
 }
 
 /**
- * Get yesterday's prices for change calculation.
- * Checks in-memory cache first, then falls back to price_log in Supabase.
- * `isCurrent` is false once the fetch asking has been replaced by a newer
- * one, and then what it read isn't kept.
+ * The session the current day's change measures from, as the UTC times it
+ * started and ended, plus its trade date in New York. After 6 PM ET a new
+ * session has begun, so the one that just closed is the reference. From
+ * Friday's close through Sunday's open the reference stays the one before
+ * Friday's, so the weekend keeps showing Friday's move.
+ */
+function getReferenceSession(nowMs = Date.now()) {
+  const now = etParts(nowMs);
+  // The trade date of the session in progress, or of Friday's over a weekend.
+  // Each date is a UTC midnight standing for a calendar day in New York.
+  const dayMs = 86400 * 1000;
+  let trade = Date.UTC(now.year, now.month - 1, now.day);
+  if (now.hour >= SESSION_START_HOUR_ET) trade += dayMs;
+  const tradeDow = new Date(trade).getUTCDay();
+  if (tradeDow === 6) trade -= dayMs;
+  else if (tradeDow === 0) trade -= 2 * dayMs;
+
+  // The trading day before it, skipping the weekend.
+  let ref = trade - dayMs;
+  const refDow = new Date(ref).getUTCDay();
+  if (refDow === 0) ref -= 2 * dayMs;
+  else if (refDow === 6) ref -= dayMs;
+
+  const d = new Date(ref);
+  const y = d.getUTCFullYear();
+  const m = d.getUTCMonth() + 1;
+  const day = d.getUTCDate();
+  // Every session opens the evening before its trade date, Monday's on Sunday.
+  return {
+    date: d.toISOString().split('T')[0],
+    start: new Date(etWallToUtc(y, m, day - 1, SESSION_START_HOUR_ET)).toISOString(),
+    end: new Date(etWallToUtc(y, m, day, SESSION_START_HOUR_ET)).toISOString(),
+  };
+}
+
+/**
+ * The reference session's last prices, for the change calculation. Read from
+ * price_log once per session, then kept in memory. `isCurrent` is false once
+ * the fetch asking has been replaced by a newer one, and then what it read
+ * isn't kept.
  */
 async function getYesterdayPrices(isCurrent = () => true) {
-  const today = new Date().toISOString().split('T')[0];
+  const session = getReferenceSession();
 
-  // Check in-memory first
-  if (previousDayPrices.date && previousDayPrices.date < today && previousDayPrices.gold > 0) {
+  if (previousDayPrices.date === session.end && previousDayPrices.gold > 0) {
     return previousDayPrices;
   }
 
-  // Fallback: check price_log for last trading day
+  // The last row price_log holds for that session. Only live readings the
+  // spike guard passed are logged, so built-in, cached and rejected prices
+  // never become the reference. Readings in the hour after the 5 PM settle
+  // hold the closing price, since nothing trades then.
   try {
-    const lastTradingDay = getLastTradingDay();
-    const dayStart = `${lastTradingDay}T00:00:00.000Z`;
-    const dayEnd = `${lastTradingDay}T23:59:59.999Z`;
-
     const { data, error } = await supabase
       .from('price_log')
       .select('gold_price, silver_price, platinum_price, palladium_price')
-      .gte('timestamp', dayStart)
-      .lte('timestamp', dayEnd)
+      .gte('timestamp', session.start)
+      .lt('timestamp', session.end)
       .order('timestamp', { ascending: false })
       .limit(1)
       .single();
@@ -118,27 +174,16 @@ async function getYesterdayPrices(isCurrent = () => true) {
         silver: parseFloat(data.silver_price),
         platinum: data.platinum_price ? parseFloat(data.platinum_price) : 0,
         palladium: data.palladium_price ? parseFloat(data.palladium_price) : 0,
-        date: lastTradingDay,
+        date: session.end,
       };
       if (isCurrent()) previousDayPrices = result;
       return result;
     }
   } catch (err) {
-    console.log('   Could not fetch last trading day prices:', err.message);
+    console.log('   Could not fetch the reference session prices:', err.message);
   }
 
   return null;
-}
-
-/**
- * Save current prices for tomorrow's change calculation.
- * Only saves once per day.
- */
-function savePreviousDayPrices(gold, silver, platinum, palladium) {
-  const today = new Date().toISOString().split('T')[0];
-  if (lastSavedDate === today || !gold || !silver) return;
-  lastSavedDate = today;
-  previousDayPrices = { gold, silver, platinum: platinum || 0, palladium: palladium || 0, date: today };
 }
 
 // ============================================
@@ -149,20 +194,24 @@ function savePreviousDayPrices(gold, silver, platinum, palladium) {
  * Calculate change data for all 4 metals given current prices and yesterday's prices.
  */
 function calculateChanges(current, yesterday) {
+  // A metal is measured only when both prices are real positive numbers.
+  // Anything else leaves it empty, so a missing price never goes out as NaN.
   const calc = (cur, prev) => {
-    if (!prev || prev === 0) return {};
+    if (!(Number.isFinite(cur) && cur > 0 && Number.isFinite(prev) && prev > 0)) return {};
     const amount = Math.round((cur - prev) * 100) / 100;
     const percent = Math.round(((cur - prev) / prev) * 10000) / 100;
     return { amount, percent, prevClose: prev };
   };
 
-  return {
-    gold: calc(current.gold, yesterday?.gold),
-    silver: calc(current.silver, yesterday?.silver),
-    platinum: calc(current.platinum, yesterday?.platinum),
-    palladium: calc(current.palladium, yesterday?.palladium),
-    source: yesterday ? 'calculated' : 'unavailable',
+  const changes = {
+    gold: calc(current?.gold, yesterday?.gold),
+    silver: calc(current?.silver, yesterday?.silver),
+    platinum: calc(current?.platinum, yesterday?.platinum),
+    palladium: calc(current?.palladium, yesterday?.palladium),
   };
+  // calculated only when at least one metal was measured.
+  const measured = Object.values(changes).some((c) => 'percent' in c);
+  return { ...changes, source: measured ? 'calculated' : 'unavailable' };
 }
 
 // ============================================
@@ -403,6 +452,18 @@ async function fetchFromMetalPriceAPI() {
   };
 }
 
+/**
+ * The prices the spike guard measures a new reading against. The cache's
+ * prices when they were read live (a cached fallback still holds the last live
+ * reading). Built-in prices were never read live, so then the last trading
+ * day's prices, or null when there are none.
+ */
+function spikeReference(cache, yesterday) {
+  if (cache.source !== 'static-fallback') return { gold: cache.prices.gold, silver: cache.prices.silver };
+  if (yesterday && yesterday.gold > 0) return { gold: yesterday.gold, silver: yesterday.silver };
+  return null;
+}
+
 // ============================================
 // MAIN FETCH FUNCTION
 // ============================================
@@ -461,6 +522,12 @@ async function fetchLiveSpotPricesNow(generation) {
       };
     }
 
+    // When the prices were read. The database reads below can be slow, and a
+    // reading taken at 4:59 PM on a Friday is still a trading-hours reading
+    // when they finish after 5. So price_log, the Friday close and the
+    // closed-market checks go by this time, not by when the fetch finished.
+    const readAt = new Date();
+
     // Always self-calculate change from last trading day's price_log entry
     const yesterday = await getYesterdayPrices(isCurrent);
 
@@ -473,18 +540,19 @@ async function fetchLiveSpotPricesNow(generation) {
 
     const changeData = calculateChanges(fetched, yesterday);
 
-    // Save for tomorrow's change calc
-    savePreviousDayPrices(fetched.gold, fetched.silver, fetched.platinum, fetched.palladium);
+    const marketsClosed = areMarketsClosed(readAt);
 
-    const marketsClosed = areMarketsClosed();
+    // The spike guard measures this reading against the last one read live.
+    // Built-in prices were never read live, so on a fresh start it measures
+    // against the last trading day's price instead, or skips the check when
+    // there's none. Taken before the cache update.
+    const prevPrices = spikeReference(spotPriceCache, yesterday);
 
-    // Snapshot previous prices for spike guard (before cache update)
-    const prevPrices = { ...spotPriceCache.prices };
-
-    // Update cache. A fallback to the cached prices keeps the time they were
-    // read live, and built-in prices were never read live at all.
+    // Update cache. Live prices are quoted at the time they were read, a
+    // fallback to the cached prices keeps the time those were read live, and
+    // built-in prices were never read live at all.
     const now = new Date();
-    let quotedAt = now.toISOString();
+    let quotedAt = readAt.toISOString();
     if (fetched.source === 'cached-fallback') quotedAt = spotPriceCache.quotedAt;
     else if (fetched.source === 'static-fallback') quotedAt = null;
     spotPriceCache = {
@@ -499,11 +567,13 @@ async function fetchLiveSpotPricesNow(generation) {
 
     console.log(`   Prices updated: Gold $${fetched.gold}, Silver $${fetched.silver} [${fetched.source}]${marketsClosed ? ' [MARKETS CLOSED]' : ''}`);
 
-    // Save as Friday close if it's Friday afternoon (after 4pm ET)
+    // Save as Friday close if it's Friday afternoon (after 4pm ET). Not once
+    // markets close at 5, though. A fetch then (a deploy on Friday evening
+    // runs one) read nothing that traded, and the close it replaced was.
     const fridayParts = {};
-    for (const p of marketFmt.formatToParts(new Date())) fridayParts[p.type] = p.value;
+    for (const p of marketFmt.formatToParts(readAt)) fridayParts[p.type] = p.value;
     const fridayDayMap = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
-    if (fridayDayMap[fridayParts.weekday] === 5 && parseInt(fridayParts.hour) >= 16) {
+    if (!marketsClosed && fridayDayMap[fridayParts.weekday] === 5 && parseInt(fridayParts.hour) >= 16) {
       console.log('   Friday afternoon — saving as Friday close');
       saveFridayClose({
         prices: spotPriceCache.prices,
@@ -519,14 +589,22 @@ async function fetchLiveSpotPricesNow(generation) {
     if (fetched.source === 'static-fallback' || fetched.source === 'cached-fallback') {
       console.log(`   Skipping price_log — source is ${fetched.source}`);
     } else {
-      // Spike guard: reject if gold or silver jumped >10% from previous cache
-      const goldPctChange = prevPrices.gold > 0 ? Math.abs((fetched.gold - prevPrices.gold) / prevPrices.gold) : 0;
-      const silverPctChange = prevPrices.silver > 0 ? Math.abs((fetched.silver - prevPrices.silver) / prevPrices.silver) : 0;
+      // Spike guard: reject if gold or silver moved more than 10% from the reference above
+      const goldPctChange = prevPrices && prevPrices.gold > 0 ? Math.abs((fetched.gold - prevPrices.gold) / prevPrices.gold) : 0;
+      const silverPctChange = prevPrices && prevPrices.silver > 0 ? Math.abs((fetched.silver - prevPrices.silver) / prevPrices.silver) : 0;
 
-      if (goldPctChange > 0.10 || silverPctChange > 0.10) {
+      // The reading is still served, so Troy is told it isn't confirmed and
+      // never takes it for a new record (services/troy-history.js).
+      spotPriceCache.spikeRejected = goldPctChange > 0.10 || silverPctChange > 0.10;
+      if (spotPriceCache.spikeRejected) {
         console.log(`   ⚠️ Spike guard: Gold ${(goldPctChange * 100).toFixed(1)}%, Silver ${(silverPctChange * 100).toFixed(1)}% — skipping price_log`);
+      } else if (marketsClosed) {
+        // The cron only fetches while markets are open, so this is a startup
+        // fetch over the weekend. Its row would read as the newest price, ahead
+        // of Friday's close, in the widget and in Monday's reference.
+        console.log('   Markets closed, so price_log is skipped');
       } else {
-        logPriceToSupabase(spotPriceCache.prices, fetched.source).catch(err => {
+        logPriceToSupabase(spotPriceCache.prices, fetched.source, readAt).catch(err => {
           console.log('   Price log skipped:', err.message);
         });
       }
@@ -555,16 +633,16 @@ async function fetchLiveSpotPricesNow(generation) {
 // ============================================
 
 /**
- * Write current prices to price_log table in Supabase.
+ * Write current prices to price_log table in Supabase, stamped with the time
+ * they were read.
  */
-async function logPriceToSupabase(prices, source) {
+async function logPriceToSupabase(prices, source, readAt = new Date()) {
   if (!prices || !prices.gold || !prices.silver) return;
 
-  const now = new Date().toISOString();
   const { error } = await supabase
     .from('price_log')
     .insert({
-      timestamp: now,
+      timestamp: readAt.toISOString(),
       gold_price: prices.gold,
       silver_price: prices.silver,
       platinum_price: prices.platinum || null,
@@ -651,10 +729,15 @@ async function getSpotPrices() {
       friday = getFridayClose();
     }
 
+    // A close's timestamp is when its fetch finished, which can be just past
+    // 5 PM for a reading taken before it. Over the weekend getSpotPrices
+    // callers (/v1/prices, MCP, junk silver, Troy's stack moves) get when the
+    // prices were read instead, and the finish time when that's unknown.
+    // getPriceSnapshot keeps the rebuild time, and its quotedAt has the read.
     if (friday) {
       return {
         prices: friday.prices,
-        timestamp: friday.timestamp,
+        timestamp: fridayQuotedAt(friday) || friday.timestamp,
         quotedAt: fridayQuotedAt(friday),
         source: friday.source + ' (friday-close)',
         cacheAgeMinutes: 0,
@@ -680,6 +763,7 @@ async function getSpotPrices() {
       cacheAgeMinutes: Math.round((cacheAge / 60000) * 10) / 10,
       change: spotPriceCache.change,
       live: spotPriceCache.live,
+      spikeRejected: Boolean(spotPriceCache.spikeRejected),
       marketsClosed,
     };
   }
@@ -695,6 +779,7 @@ async function getSpotPrices() {
     cacheAgeMinutes: 0,
     change: spotPriceCache.change,
     live: spotPriceCache.live,
+    spikeRejected: Boolean(spotPriceCache.spikeRejected),
     marketsClosed: spotPriceCache.marketsClosed,
   };
 }
@@ -738,6 +823,7 @@ function getPriceSnapshot() {
     timestamp: spotPriceCache.lastUpdated ? spotPriceCache.lastUpdated.toISOString() : null,
     quotedAt: spotPriceCache.quotedAt,
     live: spotPriceCache.live,
+    spikeRejected: Boolean(spotPriceCache.spikeRejected),
   };
 }
 
@@ -760,4 +846,7 @@ module.exports = {
   areMarketsClosed,
   logPriceToSupabase,
   fetchFromYahooFinance,
+  getReferenceSession,
+  getYesterdayPrices,
+  calculateChanges,
 };

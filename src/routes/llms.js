@@ -123,6 +123,67 @@ Manifest: https://api.troystack.ai/.well-known/mcp.json
 // ============================================================
 // OpenAPI 3.0 specification
 // ============================================================
+// The /v1/prices answer, as src/routes/prices.js builds it. timestamp is when
+// the reading was last rebuilt, and while markets are closed and a Friday close
+// is stored, when that close's prices were read. quotedAt is when its prices were last read from a live source, and
+// null when they never were, so it's nullable.
+const METAL_PRICE_SCHEMA = {
+  type: 'object',
+  required: ['symbol', 'price', 'change_pct', 'unit'],
+  properties: {
+    symbol: { type: 'string', example: 'Au' },
+    price: { type: 'number', description: 'Spot price in US dollars per troy ounce' },
+    change_pct: { type: 'number', description: 'Daily change in percent, 0 when unknown' },
+    unit: { type: 'string', example: 'USD/oz' },
+  },
+};
+
+// One metal's daily change. Every key is missing when there's no previous
+// close to measure against.
+const METAL_CHANGE_SCHEMA = {
+  type: 'object',
+  properties: {
+    amount: { type: 'number', description: 'Change in US dollars per troy ounce' },
+    percent: { type: 'number', description: 'Change in percent' },
+    prevClose: { type: 'number', description: 'The previous close the change is measured against' },
+  },
+};
+
+const PRICES_RESPONSE_SCHEMA = {
+  type: 'object',
+  required: ['success', 'timestamp', 'quotedAt', 'prices', 'source', 'cacheAgeMinutes', 'marketsClosed', 'change'],
+  properties: {
+    success: { type: 'boolean' },
+    timestamp: { type: 'string', format: 'date-time', description: 'When this reading was last rebuilt, and a failed fetch moves it. While markets are closed and a Friday close is stored, it is when that close\'s prices were read.' },
+    quotedAt: { type: 'string', format: 'date-time', nullable: true, description: 'When these prices were last read from a live source, or null if they never were.' },
+    prices: {
+      type: 'object',
+      required: ['gold', 'silver', 'platinum', 'palladium'],
+      properties: {
+        gold: METAL_PRICE_SCHEMA,
+        silver: METAL_PRICE_SCHEMA,
+        platinum: METAL_PRICE_SCHEMA,
+        palladium: METAL_PRICE_SCHEMA,
+      },
+    },
+    source: { type: 'string', description: 'Where the prices came from, such as yahoo_finance, cached-fallback or a Friday close' },
+    cacheAgeMinutes: { type: 'number', description: 'Minutes since a cached reading was rebuilt. 0 when this request ran a fetch, even one that failed and kept the old prices, and for a Friday close. timestamp and quotedAt say how old the prices are.' },
+    marketsClosed: { type: 'boolean' },
+    change: {
+      type: 'object',
+      description: 'Daily change per metal, and where it was measured from',
+      required: ['gold', 'silver', 'platinum', 'palladium', 'source'],
+      properties: {
+        gold: METAL_CHANGE_SCHEMA,
+        silver: METAL_CHANGE_SCHEMA,
+        platinum: METAL_CHANGE_SCHEMA,
+        palladium: METAL_CHANGE_SCHEMA,
+        source: { type: 'string', enum: ['calculated', 'unavailable'], description: 'calculated when at least one metal was measured against its previous close, unavailable when none could be. A metal that could not be measured is an empty object.' },
+      },
+    },
+  },
+};
+
 router.get('/openapi.json', (req, res) => {
   res.json({
     openapi: '3.0.3',
@@ -137,11 +198,14 @@ router.get('/openapi.json', (req, res) => {
       '/v1/prices': {
         get: {
           summary: 'Get live spot prices',
-          description: 'Returns current spot prices for gold, silver, platinum, and palladium with daily change percentages.',
+          description: 'Returns current spot prices for gold, silver, platinum, and palladium with daily change percentages. quotedAt is when the prices were last read from a live source, or null if they never were.',
           operationId: 'getPrices',
           tags: ['Prices'],
           responses: {
-            '200': { description: 'Live spot prices for all 4 metals' }
+            '200': {
+              description: 'Live spot prices for all 4 metals',
+              content: { 'application/json': { schema: PRICES_RESPONSE_SCHEMA } }
+            }
           }
         }
       },

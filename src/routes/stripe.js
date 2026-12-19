@@ -1092,8 +1092,8 @@ router.post('/create-checkout-session', async (req, res) => {
       mode: isLifetime ? 'payment' : 'subscription',
       customer: customerId,
       line_items: [{ price: price_id, quantity: 1 }],
-      success_url: safeRedirect(success_url, 'https://troystack.ai/settings?session_id={CHECKOUT_SESSION_ID}'),
-      cancel_url: safeRedirect(cancel_url, 'https://troystack.ai/settings'),
+      success_url: safeRedirect(success_url, 'https://troystack.com/settings?session_id={CHECKOUT_SESSION_ID}'),
+      cancel_url: safeRedirect(cancel_url, 'https://troystack.com/settings'),
       client_reference_id: user_id,
       metadata: campaign ? { user_id, tier, campaign } : { user_id, tier },
     };
@@ -1132,6 +1132,11 @@ router.post('/create-checkout-session', async (req, res) => {
 });
 
 // POST /v1/stripe/verify-session
+// The shape of a checkout id, cs_ and then letters, digits and underscores.
+// The 255-character ceiling only keeps junk short.
+const CHECKOUT_SESSION_ID = /^cs_[A-Za-z0-9_]{1,252}$/;
+// Stripe's own cap on a checkout session id, which it enforces on retrieve.
+const STRIPE_CHECKOUT_ID_MAX = 66;
 router.post('/verify-session', async (req, res) => {
   try {
     if (!stripe) {
@@ -1142,10 +1147,35 @@ router.post('/verify-session', async (req, res) => {
     if (!session_id || typeof session_id !== 'string') {
       return res.status(400).json({ error: 'session_id is required' });
     }
+    // Stripe's checkout ids start cs_. Anything else, like the junk crawlers
+    // post here, is the caller's mistake and never reaches Stripe.
+    if (!CHECKOUT_SESSION_ID.test(session_id)) {
+      return res.status(400).json({ error: 'That is not a checkout session id' });
+    }
 
-    const session = await stripe.checkout.sessions.retrieve(session_id, {
-      expand: ['subscription'],
-    });
+    let session;
+    try {
+      session = await stripe.checkout.sessions.retrieve(session_id, {
+        expand: ['subscription'],
+      });
+    } catch (error) {
+      // An id Stripe doesn't know is a 404, not a fault on our side.
+      if (error?.code === 'resource_missing') {
+        // Logged so a test id sent to the live key, or a live id sent to the
+        // test key, still shows up in the logs.
+        console.warn(`⚠️ [Stripe] verify-session: no such checkout session ${session_id.slice(0, 12)}...`);
+        return res.status(404).json({ error: 'No such checkout session' });
+      }
+      // Stripe turns away a checkout id past 66 characters as an invalid
+      // request. That's the caller's mistake too. A shorter id keeps a 500
+      // here, so a fault on our side, like a bad expand, still shows as one.
+      // Stripe's message can echo the id, so only its code and param are logged.
+      if (error?.type === 'StripeInvalidRequestError' && session_id.length > STRIPE_CHECKOUT_ID_MAX) {
+        console.warn(`⚠️ [Stripe] verify-session: Stripe refused the id ${session_id.slice(0, 12)}... (${session_id.length} characters, code ${error.code || 'none'}, param ${error.param || 'none'})`);
+        return res.status(400).json({ error: 'That is not a checkout session id' });
+      }
+      throw error;
+    }
 
     const userId = session.client_reference_id || session.metadata?.user_id;
     if (!userId || !isUUID(userId)) {
@@ -1222,7 +1252,9 @@ router.post('/verify-session', async (req, res) => {
 
   } catch (error) {
     console.error('❌ [Stripe Verify] Error:', error.message);
-    return res.status(500).json({ error: error.message });
+    // This route needs no sign-in, so Stripe's or the database's own words
+    // stay in the log and never reach the caller.
+    return res.status(500).json({ error: 'Could not verify that checkout' });
   }
 });
 
@@ -1281,7 +1313,7 @@ router.post('/customer-portal', async (req, res) => {
 
     const session = await stripe.billingPortal.sessions.create({
       customer: portalCustomer,
-      return_url: safeRedirect(return_url, 'https://troystack.ai/settings'),
+      return_url: safeRedirect(return_url, 'https://troystack.com/settings'),
     });
 
     console.log(`💳 [Stripe] Customer portal session created for user ${user_id}`);
@@ -1295,7 +1327,7 @@ router.post('/customer-portal', async (req, res) => {
 
 // GET /v1/stripe/my-plan
 // The web plan Stripe holds for the signed-in account. A plan bought on
-// troystack.ai lives in Stripe, not RevenueCat, so the iPhone app asks here
+// troystack.com lives in Stripe, not RevenueCat, so the iPhone app asks here
 // before it treats an account with no App Store plan as free. Answers
 // { plan: 'gold' | 'lifetime' | null, status, trial_end }.
 router.get('/my-plan', async (req, res) => {

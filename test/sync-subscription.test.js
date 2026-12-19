@@ -1032,6 +1032,24 @@ test('the billing page opens on the customer that holds the plan', async () => {
   assert.equal(state.portal.customer, 'cus_old');
 });
 
+test('checkout and the billing page send people back to troystack.com when the page gives no address', async () => {
+  reset({ profile: { email: 'a@example.com', stripe_customer_id: 'cus_1' } });
+  const res = fakeRes();
+  await createCheckout({ headers: { authorization: 'Bearer good-token' }, body: { user_id: USER, price_id: 'price_gold_yearly' } }, res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(state.created.success_url, 'https://troystack.com/settings?session_id={CHECKOUT_SESSION_ID}');
+  assert.equal(state.created.cancel_url, 'https://troystack.com/settings');
+
+  reset({
+    profile: { stripe_customer_id: 'cus_1' },
+    subscriptions: [{ id: 'sub_1', customer: 'cus_1', status: 'active', items: { data: [{ price: { id: 'price_gold_monthly', product: 'prod_gold' } }] } }],
+  });
+  const portal = fakeRes();
+  await portalHandler({ headers: { authorization: 'Bearer good-token' }, body: { user_id: USER } }, portal);
+  assert.equal(portal.statusCode, 200);
+  assert.equal(state.portal.return_url, 'https://troystack.com/settings');
+});
+
 test('a late subscription update is checked against where the subscription stands now', async () => {
   reset({
     profile: { id: USER, subscription_tier: 'free', subscription_status: 'canceled', stripe_customer_id: 'cus_1' },
@@ -1948,4 +1966,122 @@ test('a checkout landing while the reconcile holds the account waits its turn', 
   }
   assert.equal(res.statusCode, 500);
   assert.equal(state.updates.length, 0);
+});
+
+test('verify-session answers a junk id with 400 and an unknown one with 404, not 500', async () => {
+  reset({});
+  for (const id of ['x`', 'pi_123', 'cs_', 'cs_abc/../x', `cs_${'a'.repeat(253)}`]) {
+    const res = fakeRes();
+    await verifySession({ body: { session_id: id } }, res);
+    assert.equal(res.statusCode, 400, id);
+  }
+  assert.deepEqual(state.stripeCalls, [], 'a junk id never reaches Stripe');
+
+  const real = fakeStripe.checkout.sessions.retrieve;
+  fakeStripe.checkout.sessions.retrieve = async () => {
+    state.stripeCalls.push('checkout.sessions.retrieve');
+    throw Object.assign(new Error('No such checkout.session: cs_live_gone'), { type: 'StripeInvalidRequestError', code: 'resource_missing' });
+  };
+  try {
+    let res = fakeRes();
+    await verifySession({ body: { session_id: 'cs_live_gone' } }, res);
+    assert.equal(res.statusCode, 404);
+    assert.equal(state.updates.length, 0);
+
+    fakeStripe.checkout.sessions.retrieve = async () => {
+      state.stripeCalls.push('checkout.sessions.retrieve');
+      throw Object.assign(new Error('Stripe is down'), { type: 'StripeAPIError' });
+    };
+    state.stripeCalls.length = 0;
+    res = fakeRes();
+    await verifySession({ body: { session_id: 'cs_live_ok' } }, res);
+    assert.equal(res.statusCode, 500, 'a real Stripe fault still reads as ours');
+    assert.deepEqual(state.stripeCalls, ['checkout.sessions.retrieve'], 'the Stripe fault came from the call');
+
+    // A 66-character id, the longest Stripe issues, that Stripe doesn't know is a 404.
+    fakeStripe.checkout.sessions.retrieve = async () => {
+      state.stripeCalls.push('checkout.sessions.retrieve');
+      throw Object.assign(new Error('No such checkout.session'), { type: 'StripeInvalidRequestError', code: 'resource_missing' });
+    };
+    state.stripeCalls.length = 0;
+    res = fakeRes();
+    await quietly(() => verifySession({ body: { session_id: `cs_live_${'a'.repeat(58)}` } }, res));
+    assert.equal(res.statusCode, 404);
+    assert.deepEqual(state.stripeCalls, ['checkout.sessions.retrieve']);
+
+    // Stripe turns away a checkout id past 66 characters as an invalid
+    // request, not resource_missing. That's the caller's 400, not our 500.
+    fakeStripe.checkout.sessions.retrieve = async () => {
+      state.stripeCalls.push('checkout.sessions.retrieve');
+      throw Object.assign(new Error('Invalid checkout.session id: must be at most 66 characters'), { type: 'StripeInvalidRequestError', statusCode: 400 });
+    };
+    state.stripeCalls.length = 0;
+    res = fakeRes();
+    await quietly(() => verifySession({ body: { session_id: `cs_live_${'b'.repeat(100)}` } }, res));
+    assert.equal(res.statusCode, 400);
+    assert.deepEqual(state.stripeCalls, ['checkout.sessions.retrieve']);
+    assert.equal(state.updates.length, 0);
+
+    // The same error on an id Stripe could have issued is ours, so it stays 500.
+    fakeStripe.checkout.sessions.retrieve = async () => {
+      throw Object.assign(new Error('This property cannot be expanded (subscriptionz).'), { type: 'StripeInvalidRequestError', statusCode: 400, param: 'expand' });
+    };
+    res = fakeRes();
+    await quietly(() => verifySession({ body: { session_id: `cs_live_${'d'.repeat(58)}` } }, res));
+    assert.equal(res.statusCode, 500, 'a bad request of ours on a real-length id still reads as ours');
+    assert.equal(res.body.error, 'Could not verify that checkout', "Stripe's words stay out of the answer");
+
+    // One past Stripe's cap is the caller's 400, so the cap sits at exactly 66.
+    fakeStripe.checkout.sessions.retrieve = async () => {
+      state.stripeCalls.push('checkout.sessions.retrieve');
+      throw Object.assign(new Error('Invalid checkout.session id: must be at most 66 characters'), { type: 'StripeInvalidRequestError', statusCode: 400 });
+    };
+    state.stripeCalls.length = 0;
+    res = fakeRes();
+    await quietly(() => verifySession({ body: { session_id: `cs_live_${'e'.repeat(59)}` } }, res));
+    assert.equal(res.statusCode, 400, 'a 67-character id is past the cap');
+    assert.deepEqual(state.stripeCalls, ['checkout.sessions.retrieve'], 'the 67-character id reached Stripe');
+    assert.equal(state.updates.length, 0);
+
+    // An id at the shape check's 255-character ceiling still goes to Stripe,
+    // which turns it away, so the caller gets a 400.
+    const ceiling = `cs_${'f'.repeat(252)}`;
+    assert.equal(ceiling.length, 255);
+    state.stripeCalls.length = 0;
+    res = fakeRes();
+    await quietly(() => verifySession({ body: { session_id: ceiling } }, res));
+    assert.equal(res.statusCode, 400);
+    assert.deepEqual(state.stripeCalls, ['checkout.sessions.retrieve'], 'a 255-character id reached Stripe');
+    assert.equal(state.updates.length, 0);
+  } finally {
+    fakeStripe.checkout.sessions.retrieve = real;
+  }
+});
+
+test('verify-session warns with only the first 12 characters of an id Stripe turns away', async () => {
+  reset({});
+  const real = fakeStripe.checkout.sessions.retrieve;
+  const before = console.warn;
+  const lines = [];
+  console.warn = (...args) => lines.push(args.join(' '));
+  const longId = `cs_live_${'c'.repeat(60)}SECRETTAIL`;
+  try {
+    for (const error of [
+      Object.assign(new Error('No such checkout.session'), { type: 'StripeInvalidRequestError', code: 'resource_missing' }),
+      Object.assign(new Error(`Invalid checkout.session id: ${longId}`), { type: 'StripeInvalidRequestError' }),
+    ]) {
+      fakeStripe.checkout.sessions.retrieve = async () => { throw error; };
+      await verifySession({ body: { session_id: longId } }, fakeRes());
+    }
+  } finally {
+    console.warn = before;
+    fakeStripe.checkout.sessions.retrieve = real;
+  }
+  assert.equal(lines.length, 2);
+  for (const line of lines) {
+    assert.match(line, /^⚠️ \[Stripe\] verify-session/);
+    assert.ok(line.includes(`${longId.slice(0, 12)}...`), line);
+    assert.ok(!line.includes(longId.slice(0, 13)), line);
+    assert.ok(!line.includes('SECRETTAIL'), line);
+  }
 });
