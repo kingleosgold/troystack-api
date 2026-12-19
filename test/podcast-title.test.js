@@ -367,3 +367,62 @@ test('stacked signs, dashes, words and parentheses in the notes all keep the min
   }
   assert.deepEqual(numbersIn('minus -$12 and -$-12', { rounding: false }).map((n) => n.value), [-12, -12]);
 });
+
+test('a move word right before the day\'s price is refused, since it reads as the size of the move', () => {
+  for (const headline of [
+    'Gold Drops $4,057 on Rate Hikes',
+    'Gold Drops $4,057.10 on Rate Hikes',
+    'Silver Slips $53.77 as Dollar Firms',
+    'Gold Edges Up $4,057 as Fed Waits',
+    'Silver Rallies $53.77 on Supply Worries',
+    'Gold Down $4,057 on Rate Hikes',
+    'Gold Slumps $4,057 on Rate Hikes',
+    'Gold Dives $4,057 on Rate Hikes',
+    'Gold Pulls Back $4,057 on Rate Hikes',
+    'Gold Gives Up $4,057 on Rate Hikes',
+    'Gold Off $4,057 on Rate Hikes',
+    'Silver Sags $53.77 as Dollar Firms',
+  ]) {
+    const problems = headlineProblems(headline, SOURCE, SUFFIX, ARTICLE);
+    assert.ok(problems.some((p) => p.startsWith('price read as a move')), `${headline}: ${problems.join('; ')}`);
+  }
+});
+
+test('the price after to, near, below or a non-move verb still passes', () => {
+  for (const headline of [
+    'Gold Drops to $4,057 on Rate Hikes',
+    'Silver Slips Below $53.77 as Dollar Firms',
+    'Gold Holds $4,057, Silver $53.77 as Fed Decision Looms',
+    'Gold Tests $4,057 as Fed Decision Looms',
+  ]) {
+    assert.deepStrictEqual(headlineProblems(headline, SOURCE, SUFFIX, ARTICLE), [], headline);
+  }
+});
+
+test('a real dollar move the notes give is not mistaken for the price', () => {
+  const article = { ...ARTICLE, troy_one_liner: `${ARTICLE.troy_one_liner} Gold gained $40 overnight.` };
+  const source = `${article.troy_one_liner}\n${ARTICLE.troy_commentary.split('\n\n')[0]}\n$4057.10 $53.77`;
+  assert.deepStrictEqual(headlineProblems('Gold Gains $40 as Fed Decision Looms', source, SUFFIX, article), []);
+});
+
+test('buildEpisodeTitle asks again when the price reads as a move', async () => {
+  const replies = ['Gold Drops $4,057 on Rate Hikes', 'Gold Drops to $4,057 on Rate Hikes'];
+  const notes = [];
+  const generate = async (_a, { retryNote } = {}) => { notes.push(retryNote); return replies.shift(); };
+  const r = await buildEpisodeTitle(ARTICLE, { generate });
+  assert.strictEqual(r.title, 'Gold Drops to $4,057 on Rate Hikes | Jan 31');
+  assert.strictEqual(r.source, 'generated');
+  assert.match(notes[1], /price read as a move/);
+});
+
+test('without the article, the move rule has no prices and stays quiet', () => {
+  assert.deepStrictEqual(headlineProblems('Gold Drops $4,057 on Rate Hikes', SOURCE, SUFFIX), []);
+});
+
+test('the 12/19 title is refused with a trailing-zero price stored as a string', () => {
+  const article = { ...ARTICLE, gold_price_at_publish: '3677.90', silver_price_at_publish: '43.14' };
+  const source = '$3677.90 $43.14 and silver near $43';
+  assert.ok(headlineProblems('Gold Drops $3,677.90 on Rate Hikes', source, SUFFIX, article).some((p) => p.startsWith('price read as a move')));
+  assert.ok(!headlineProblems('Gold Gains $43 on Rate Hikes', source, SUFFIX, article).some((p) => p.startsWith('price read as a move')), 'a gold move the size of silver\'s whole-dollar price is not refused');
+  assert.deepStrictEqual(headlineProblems('Gold Drops to $3,677.90 on Rate Hikes', source, SUFFIX, article), []);
+});
