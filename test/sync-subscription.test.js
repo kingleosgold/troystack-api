@@ -87,6 +87,7 @@ function reset(over = {}) {
   }, over);
   router.resetGoldProductCache();
   router.resetCustomerSearchCache();
+  router.resetCountedEvents();
 }
 
 // A JSON field of an app_state value, as PostgREST's value->>field filter reads it.
@@ -2183,4 +2184,38 @@ test('other subscription changes and non-Gold prices count no conversion', async
     await stripeEvent({ type: 'customer.subscription.updated', data: { object, previous_attributes: previous } });
     assert.deepEqual(state.funnel, [], JSON.stringify(previous));
   }
+});
+
+test('a subscription paid by a delayed method counts paid once, when the payment goes through', async () => {
+  reset({
+    profile: { id: USER, subscription_tier: 'free', stripe_customer_id: 'cus_1' },
+    subscriptionById: { sub_1: { status: 'active', items: { data: [{ price: MONTHLY }] } } },
+  });
+  const object = { id: 'cs_ach_sub', client_reference_id: USER, subscription: 'sub_1', customer: 'cus_1', payment_status: 'unpaid', metadata: { user_id: USER, tier: 'gold' } };
+  await stripeEvent({ id: 'evt_done', type: 'checkout.session.completed', data: { object } });
+  assert.deepEqual(state.funnel, []);
+  await stripeEvent({ id: 'evt_paid', type: 'checkout.session.async_payment_succeeded', data: { object: { ...object, payment_status: 'paid' } } });
+  assert.deepEqual(state.funnel, [['paid', 'monthly', '']]);
+});
+
+test('an event Stripe delivers twice is counted once', async () => {
+  reset({
+    profile: { id: USER, subscription_tier: 'free', stripe_customer_id: 'cus_1' },
+    subscriptionById: { sub_1: { status: 'trialing', trial_end: 1760000000, items: { data: [{ price: YEARLY }] } } },
+  });
+  const event = { id: 'evt_twice', ...checkoutEvent({ user_id: USER, tier: 'gold' }) };
+  await stripeEvent(event);
+  await stripeEvent(event);
+  assert.equal(state.updates.length, 2, 'the plan is still written each time');
+  assert.deepEqual(state.funnel, [['trial_start', 'yearly', '']]);
+
+  const sub = { id: 'sub_old', customer: 'cus_1', status: 'active', items: { data: [{ price: YEARLY }] } };
+  reset({
+    profile: { id: USER, subscription_tier: 'gold', subscription_status: 'trialing', stripe_customer_id: 'cus_1' },
+    subscriptionById: { sub_old: sub },
+  });
+  const converted = { id: 'evt_conv', type: 'customer.subscription.updated', data: { object: sub, previous_attributes: { status: 'trialing' } } };
+  await stripeEvent(converted);
+  await stripeEvent(converted);
+  assert.deepEqual(state.funnel, [['trial_convert', 'yearly', '']]);
 });

@@ -100,6 +100,18 @@ function funnelPlan(tier, price) {
   return interval === 'year' ? 'yearly' : interval === 'month' ? 'monthly' : '';
 }
 
+// Stripe event ids already counted by this instance, newest last, so an event
+// Stripe delivers twice isn't counted twice. Held in memory only, since the
+// funnel keeps nothing that leads back to a customer.
+const countedEvents = new Set();
+function firstCount(eventId) {
+  if (!eventId) return true;
+  if (countedEvents.has(eventId)) return false;
+  countedEvents.add(eventId);
+  if (countedEvents.size > 1000) countedEvents.delete(countedEvents.values().next().value);
+  return true;
+}
+
 // Counts a Gold free week that became a paid plan. Only a Gold price
 // counts. A Gold product that can't be read leaves it uncounted rather than
 // fail an event whose plan is already saved.
@@ -706,9 +718,15 @@ async function stripeWebhookHandler(req, res) {
           console.log(`✅ [Stripe Webhook] checkout.session.completed: user=${userId}, tier=${tier}`);
         }
         // Counted only once the plan is saved, so an event Stripe sends again
-        // after a 500 isn't counted twice. Waited on so the count lands
-        // before the reply, and bumpFunnel never throws.
-        await bumpFunnel(supabase, bought);
+        // after a 500 isn't counted twice. A checkout whose payment is still
+        // on its way is counted when async_payment_succeeded says it went
+        // through, not here as well. A tier that isn't Gold isn't a sale.
+        // Waited on so the count lands before the reply, and bumpFunnel never
+        // throws.
+        const paymentPending = event.type === 'checkout.session.completed' && session.payment_status === 'unpaid';
+        if (!paymentPending && tier !== 'free' && firstCount(event.id)) {
+          await bumpFunnel(supabase, bought);
+        }
         break;
       }
 
@@ -779,7 +797,7 @@ async function stripeWebhookHandler(req, res) {
           return true;
         });
         if (!written) return res.status(500).send('Profile update failed');
-        if (converted) await countTrialConverted(event.data.object);
+        if (converted && firstCount(event.id)) await countTrialConverted(event.data.object);
         break;
       }
 
@@ -1558,6 +1576,7 @@ async function reconcileWebGold({ maxEndings = 10, now = new Date() } = {}) {
 }
 router.reconcileWebGold = reconcileWebGold;
 
+router.resetCountedEvents = () => countedEvents.clear();
 module.exports = router;
 module.exports.stripeWebhookHandler = stripeWebhookHandler;
 // The RevenueCat webhook lives in its own module. index.js still imports it from here.
