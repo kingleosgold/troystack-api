@@ -2219,3 +2219,23 @@ test('an event Stripe delivers twice is counted once', async () => {
   await stripeEvent(converted);
   assert.deepEqual(state.funnel, [['trial_convert', 'yearly', '']]);
 });
+
+test('a trial checkout handled after the week ended still counts trial_start', async () => {
+  reset({
+    profile: { id: USER, subscription_tier: 'gold', stripe_customer_id: 'cus_1' },
+    subscriptionById: { sub_1: { status: 'active', trial_start: 1759400000, trial_end: 1760000000, items: { data: [{ price: YEARLY }] } } },
+  });
+  await stripeEvent(checkoutEvent({ user_id: USER, tier: 'gold' }));
+  assert.deepEqual(state.funnel, [['trial_start', 'yearly', '']]);
+});
+
+test('a non-Gold subscription on a lifetime account counts no sale', async () => {
+  reset({
+    profile: { id: USER, subscription_tier: 'lifetime', stripe_customer_id: 'cus_1' },
+    subscriptionById: { sub_1: { status: 'active', items: { data: [{ price: { id: 'price_other', product: 'prod_other', recurring: { interval: 'month' } } }] } } },
+  });
+  const res = await stripeEvent(checkoutEvent({ user_id: USER }));
+  assert.equal(res.statusCode, 200);
+  assert.equal(state.updates[0].subscription_tier, 'lifetime');
+  assert.deepEqual(state.funnel, []);
+});

@@ -634,8 +634,9 @@ async function stripeWebhookHandler(req, res) {
         let subscriptionStatus = 'active';
         let trialEnd = null;
         // What this checkout bought, for the funnel. A subscription reads its
-        // price, which is set below.
+        // price and whether it began with a free week, both set below.
         let boughtPrice = null;
+        let boughtTrial = false;
 
         // Anything that can't be read throws, the handler answers 500 and
         // Stripe sends the event again, rather than a wrong plan being saved.
@@ -657,6 +658,9 @@ async function stripeWebhookHandler(req, res) {
             tier = await tierForCheckout(session, price);
           }
           boughtPrice = price;
+          // Stripe keeps trial_end once the free week is over, so an event
+          // handled late still counts the trial this checkout started.
+          boughtTrial = Boolean(subscription.trial_end);
           subscriptionStatus = subscription.status;
           if (subscription.trial_end) {
             trialEnd = new Date(subscription.trial_end * 1000).toISOString();
@@ -685,9 +689,11 @@ async function stripeWebhookHandler(req, res) {
         }
         // The funnel counts what was bought, before an account that already
         // holds lifetime keeps it below. A free week started counts as a
-        // trial, anything charged now as paid.
+        // trial, anything charged now as paid. A tier that isn't Gold isn't
+        // a sale.
+        const boughtGold = tier !== 'free';
         const bought = {
-          step: subscriptionStatus === 'trialing' ? 'trial_start' : 'paid',
+          step: boughtTrial ? 'trial_start' : 'paid',
           plan: funnelPlan(tier, boughtPrice),
           campaign: session.metadata?.campaign,
         };
@@ -720,11 +726,10 @@ async function stripeWebhookHandler(req, res) {
         // Counted only once the plan is saved, so an event Stripe sends again
         // after a 500 isn't counted twice. A checkout whose payment is still
         // on its way is counted when async_payment_succeeded says it went
-        // through, not here as well. A tier that isn't Gold isn't a sale.
-        // Waited on so the count lands before the reply, and bumpFunnel never
-        // throws.
+        // through, not here as well. Waited on so the count lands before the
+        // reply, and bumpFunnel never throws.
         const paymentPending = event.type === 'checkout.session.completed' && session.payment_status === 'unpaid';
-        if (!paymentPending && tier !== 'free' && firstCount(event.id)) {
+        if (!paymentPending && boughtGold && firstCount(event.id)) {
           await bumpFunnel(supabase, bought);
         }
         break;
