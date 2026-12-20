@@ -92,6 +92,42 @@ async function tierForCheckout(session, price) {
   }
 }
 
+// The plan the funnel counts a Gold price under: lifetime, or the price's
+// billing interval. Anything else counts as blank.
+function funnelPlan(tier, price) {
+  if (tier === 'lifetime') return 'lifetime';
+  const interval = price?.recurring?.interval;
+  return interval === 'year' ? 'yearly' : interval === 'month' ? 'monthly' : '';
+}
+
+// Stripe event ids already counted by this instance, newest last, so an event
+// Stripe delivers twice isn't counted twice. Held in memory only, since the
+// funnel keeps nothing that leads back to a customer.
+const countedEvents = new Set();
+function firstCount(eventId) {
+  if (!eventId) return true;
+  if (countedEvents.has(eventId)) return false;
+  countedEvents.add(eventId);
+  if (countedEvents.size > 1000) countedEvents.delete(countedEvents.values().next().value);
+  return true;
+}
+
+// Counts a Gold free week that became a paid plan. Only a Gold price
+// counts. A Gold product that can't be read leaves it uncounted rather than
+// fail an event whose plan is already saved.
+async function countTrialConverted(subscription) {
+  const price = subscription?.items?.data?.[0]?.price;
+  let tier;
+  try {
+    tier = await tierForSubscriptionPrice(price);
+  } catch (e) {
+    console.warn('[Funnel] Could not read the Gold product to count a trial that converted:', e.message);
+    return;
+  }
+  if (tier === 'free') return;
+  await bumpFunnel(supabase, { step: 'trial_convert', plan: funnelPlan(tier, price), campaign: subscription.metadata?.campaign });
+}
+
 // Every record a Stripe list holds, newest first, a page at a time. A history
 // longer than this reads throws, since stopping partway isn't an answer.
 async function* everyRecord(list, params, { pageSize = 100, maxPages = 10 } = {}) {
@@ -597,6 +633,10 @@ async function stripeWebhookHandler(req, res) {
         let tier = session.metadata?.tier || 'gold';
         let subscriptionStatus = 'active';
         let trialEnd = null;
+        // What this checkout bought, for the funnel. A subscription reads its
+        // price and whether it began with a free week, both set below.
+        let boughtPrice = null;
+        let boughtTrial = false;
 
         // Anything that can't be read throws, the handler answers 500 and
         // Stripe sends the event again, rather than a wrong plan being saved.
@@ -617,6 +657,10 @@ async function stripeWebhookHandler(req, res) {
           if (price?.id) {
             tier = await tierForCheckout(session, price);
           }
+          boughtPrice = price;
+          // Stripe keeps trial_end once the free week is over, so an event
+          // handled late still counts the trial this checkout started.
+          boughtTrial = Boolean(subscription.trial_end);
           subscriptionStatus = subscription.status;
           if (subscription.trial_end) {
             trialEnd = new Date(subscription.trial_end * 1000).toISOString();
@@ -643,6 +687,16 @@ async function stripeWebhookHandler(req, res) {
             break;
           }
         }
+        // The funnel counts what was bought, before an account that already
+        // holds lifetime keeps it below. A free week started counts as a
+        // trial, anything charged now as paid. A tier that isn't Gold isn't
+        // a sale.
+        const boughtGold = tier !== 'free';
+        const bought = {
+          step: boughtTrial ? 'trial_start' : 'paid',
+          plan: funnelPlan(tier, boughtPrice),
+          campaign: session.metadata?.campaign,
+        };
         // Written in the account's turn, which the daily reconcile takes too,
         // so a purchase landing while it checks the account isn't written over.
         const { error } = await withAccountTurn(userId, async () => {
@@ -669,10 +723,22 @@ async function stripeWebhookHandler(req, res) {
         } else {
           console.log(`✅ [Stripe Webhook] checkout.session.completed: user=${userId}, tier=${tier}`);
         }
+        // Counted only once the plan is saved, so an event Stripe sends again
+        // after a 500 isn't counted twice. A checkout whose payment is still
+        // on its way is counted when async_payment_succeeded says it went
+        // through, not here as well. Waited on so the count lands before the
+        // reply, and bumpFunnel never throws.
+        const paymentPending = event.type === 'checkout.session.completed' && session.payment_status === 'unpaid';
+        if (!paymentPending && boughtGold && firstCount(event.id)) {
+          await bumpFunnel(supabase, bought);
+        }
         break;
       }
 
       case 'customer.subscription.updated': {
+        // A free week that turned into a paid plan, as this event saw it.
+        // Stripe names the status it changed from in previous_attributes.
+        const converted = event.data.previous_attributes?.status === 'trialing' && event.data.object?.status === 'active';
         // Events can arrive late, and a retry repeats an older one, so the
         // subscription is read again and the plan follows where it stands now.
         const subscription = await stripe.subscriptions.retrieve(event.data.object.id);
@@ -736,6 +802,7 @@ async function stripeWebhookHandler(req, res) {
           return true;
         });
         if (!written) return res.status(500).send('Profile update failed');
+        if (converted && firstCount(event.id)) await countTrialConverted(event.data.object);
         break;
       }
 
@@ -1514,6 +1581,7 @@ async function reconcileWebGold({ maxEndings = 10, now = new Date() } = {}) {
 }
 router.reconcileWebGold = reconcileWebGold;
 
+router.resetCountedEvents = () => countedEvents.clear();
 module.exports = router;
 module.exports.stripeWebhookHandler = stripeWebhookHandler;
 // The RevenueCat webhook lives in its own module. index.js still imports it from here.

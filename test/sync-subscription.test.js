@@ -82,9 +82,12 @@ function reset(over = {}) {
     cancelFails: false,
     // Listing profiles for the daily reconcile fails with this error.
     listError: null,
+    // Funnel steps counted, as [step, plan, campaign].
+    funnel: [],
   }, over);
   router.resetGoldProductCache();
   router.resetCustomerSearchCache();
+  router.resetCountedEvents();
 }
 
 // A JSON field of an app_state value, as PostgREST's value->>field filter reads it.
@@ -143,6 +146,11 @@ const appStateTable = {
 };
 
 const fakeSupabase = {
+  // Funnel counts, recorded as [step, plan, campaign].
+  rpc: async (name, args) => {
+    if (name === 'bump_funnel_count') state.funnel.push([args.p_step, args.p_plan, args.p_campaign]);
+    return { error: null };
+  },
   auth: {
     getUser: async (token) => (TOKENS.has(token) ? { data: { user: { id: TOKENS.get(token) } }, error: null } : { data: { user: null }, error: { message: 'invalid JWT' } }),
     admin: {
@@ -2084,4 +2092,150 @@ test('verify-session warns with only the first 12 characters of an id Stripe tur
     assert.ok(!line.includes(longId.slice(0, 13)), line);
     assert.ok(!line.includes('SECRETTAIL'), line);
   }
+});
+
+// The funnel counts what a completed checkout bought and a free week that
+// became a paid plan, once each plan is saved.
+const YEARLY = { id: 'price_gold_yearly', product: 'prod_gold', recurring: { interval: 'year' } };
+const MONTHLY = { id: 'price_gold_monthly', product: 'prod_gold', recurring: { interval: 'month' } };
+
+test('a checkout that starts the free week counts trial_start with its plan and campaign', async () => {
+  reset({
+    profile: { id: USER, subscription_tier: 'free', stripe_customer_id: 'cus_1' },
+    subscriptionById: { sub_1: { status: 'trialing', trial_end: 1760000000, items: { data: [{ price: YEARLY }] } } },
+  });
+  const res = await stripeEvent(checkoutEvent({ user_id: USER, tier: 'gold', campaign: 'webapp-gold' }));
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(state.funnel, [['trial_start', 'yearly', 'webapp-gold']]);
+});
+
+test('a checkout charged now counts paid, and a lifetime one counts paid lifetime', async () => {
+  reset({
+    profile: { id: USER, subscription_tier: 'free', stripe_customer_id: 'cus_1' },
+    subscriptionById: { sub_1: { status: 'active', items: { data: [{ price: MONTHLY }] } } },
+  });
+  await stripeEvent(checkoutEvent({ user_id: USER, tier: 'gold' }));
+  assert.deepEqual(state.funnel, [['paid', 'monthly', '']]);
+
+  reset({ profile: { id: USER, subscription_tier: 'free', stripe_customer_id: 'cus_1' }, charges: { pi_life: { refunded: false } } });
+  await stripeEvent({
+    type: 'checkout.session.completed',
+    data: { object: { id: 'cs_life', mode: 'payment', payment_status: 'paid', customer: 'cus_1', client_reference_id: USER, metadata: { user_id: USER, tier: 'lifetime', campaign: 'site-pricing-plans' }, payment_intent: 'pi_life' } },
+  });
+  assert.equal(state.updates[0].subscription_tier, 'lifetime');
+  assert.deepEqual(state.funnel, [['paid', 'lifetime', 'site-pricing-plans']]);
+});
+
+test('a checkout counts nothing when its plan is not saved or not given', async () => {
+  reset({
+    profile: { id: USER, subscription_tier: 'free', stripe_customer_id: 'cus_1' },
+    updateError: { message: 'permission denied' },
+    subscriptionById: { sub_1: { status: 'trialing', trial_end: 1760000000, items: { data: [{ price: YEARLY }] } } },
+  });
+  const res = await stripeEvent(checkoutEvent({ user_id: USER, tier: 'gold' }));
+  assert.equal(res.statusCode, 500);
+  assert.deepEqual(state.funnel, []);
+
+  reset({ subscriptionById: { sub_1: { status: 'canceled', items: { data: [{ price: YEARLY }] } } } });
+  await stripeEvent(checkoutEvent({ user_id: USER, tier: 'gold' }));
+  assert.deepEqual(state.funnel, [], 'an ended subscription buys nothing');
+
+  reset({ profile: { id: USER, subscription_tier: 'free', stripe_customer_id: 'cus_1' } });
+  await stripeEvent({
+    type: 'checkout.session.completed',
+    data: { object: { id: 'cs_ach', mode: 'payment', payment_status: 'unpaid', customer: 'cus_1', client_reference_id: USER, metadata: { user_id: USER, tier: 'lifetime' }, payment_intent: 'pi_ach' } },
+  });
+  assert.deepEqual(state.funnel, [], 'an unpaid one-time checkout buys nothing yet');
+});
+
+test('a Gold free week that turns active counts trial_convert once its plan is saved', async () => {
+  const sub = { id: 'sub_old', customer: 'cus_1', status: 'active', metadata: { campaign: 'webapp-first-holding' }, items: { data: [{ price: YEARLY }] } };
+  const converted = { type: 'customer.subscription.updated', data: { object: sub, previous_attributes: { status: 'trialing' } } };
+  reset({
+    profile: { id: USER, subscription_tier: 'gold', subscription_status: 'trialing', stripe_customer_id: 'cus_1' },
+    subscriptionById: { sub_old: sub },
+  });
+  let res = await stripeEvent(converted);
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(state.funnel, [['trial_convert', 'yearly', 'webapp-first-holding']]);
+
+  reset({
+    profile: { id: USER, subscription_tier: 'gold', subscription_status: 'trialing', stripe_customer_id: 'cus_1' },
+    subscriptionById: { sub_old: sub },
+    updateError: { message: 'permission denied' },
+  });
+  res = await stripeEvent(converted);
+  assert.equal(res.statusCode, 500);
+  assert.deepEqual(state.funnel, [], 'a failed write is retried, not counted');
+});
+
+test('other subscription changes and non-Gold prices count no conversion', async () => {
+  const base = { id: 'sub_old', customer: 'cus_1', status: 'active', items: { data: [{ price: MONTHLY }] } };
+  for (const [object, previous] of [
+    [base, { cancel_at_period_end: true }],
+    [base, { status: 'past_due' }],
+    [{ ...base, status: 'canceled' }, { status: 'trialing' }],
+    [{ ...base, items: { data: [{ price: { id: 'price_other', product: 'prod_other', recurring: { interval: 'month' } } }] } }, { status: 'trialing' }],
+  ]) {
+    reset({
+      profile: { id: USER, subscription_tier: 'gold', subscription_status: 'active', stripe_customer_id: 'cus_1' },
+      subscriptionById: { sub_old: object },
+    });
+    await stripeEvent({ type: 'customer.subscription.updated', data: { object, previous_attributes: previous } });
+    assert.deepEqual(state.funnel, [], JSON.stringify(previous));
+  }
+});
+
+test('a subscription paid by a delayed method counts paid once, when the payment goes through', async () => {
+  reset({
+    profile: { id: USER, subscription_tier: 'free', stripe_customer_id: 'cus_1' },
+    subscriptionById: { sub_1: { status: 'active', items: { data: [{ price: MONTHLY }] } } },
+  });
+  const object = { id: 'cs_ach_sub', client_reference_id: USER, subscription: 'sub_1', customer: 'cus_1', payment_status: 'unpaid', metadata: { user_id: USER, tier: 'gold' } };
+  await stripeEvent({ id: 'evt_done', type: 'checkout.session.completed', data: { object } });
+  assert.deepEqual(state.funnel, []);
+  await stripeEvent({ id: 'evt_paid', type: 'checkout.session.async_payment_succeeded', data: { object: { ...object, payment_status: 'paid' } } });
+  assert.deepEqual(state.funnel, [['paid', 'monthly', '']]);
+});
+
+test('an event Stripe delivers twice is counted once', async () => {
+  reset({
+    profile: { id: USER, subscription_tier: 'free', stripe_customer_id: 'cus_1' },
+    subscriptionById: { sub_1: { status: 'trialing', trial_end: 1760000000, items: { data: [{ price: YEARLY }] } } },
+  });
+  const event = { id: 'evt_twice', ...checkoutEvent({ user_id: USER, tier: 'gold' }) };
+  await stripeEvent(event);
+  await stripeEvent(event);
+  assert.equal(state.updates.length, 2, 'the plan is still written each time');
+  assert.deepEqual(state.funnel, [['trial_start', 'yearly', '']]);
+
+  const sub = { id: 'sub_old', customer: 'cus_1', status: 'active', items: { data: [{ price: YEARLY }] } };
+  reset({
+    profile: { id: USER, subscription_tier: 'gold', subscription_status: 'trialing', stripe_customer_id: 'cus_1' },
+    subscriptionById: { sub_old: sub },
+  });
+  const converted = { id: 'evt_conv', type: 'customer.subscription.updated', data: { object: sub, previous_attributes: { status: 'trialing' } } };
+  await stripeEvent(converted);
+  await stripeEvent(converted);
+  assert.deepEqual(state.funnel, [['trial_convert', 'yearly', '']]);
+});
+
+test('a trial checkout handled after the week ended still counts trial_start', async () => {
+  reset({
+    profile: { id: USER, subscription_tier: 'gold', stripe_customer_id: 'cus_1' },
+    subscriptionById: { sub_1: { status: 'active', trial_start: 1759400000, trial_end: 1760000000, items: { data: [{ price: YEARLY }] } } },
+  });
+  await stripeEvent(checkoutEvent({ user_id: USER, tier: 'gold' }));
+  assert.deepEqual(state.funnel, [['trial_start', 'yearly', '']]);
+});
+
+test('a non-Gold subscription on a lifetime account counts no sale', async () => {
+  reset({
+    profile: { id: USER, subscription_tier: 'lifetime', stripe_customer_id: 'cus_1' },
+    subscriptionById: { sub_1: { status: 'active', items: { data: [{ price: { id: 'price_other', product: 'prod_other', recurring: { interval: 'month' } } }] } } },
+  });
+  const res = await stripeEvent(checkoutEvent({ user_id: USER }));
+  assert.equal(res.statusCode, 200);
+  assert.equal(state.updates[0].subscription_tier, 'lifetime');
+  assert.deepEqual(state.funnel, []);
 });
