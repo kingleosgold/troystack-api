@@ -18,10 +18,11 @@ module.exports = [
       const ageSec = Math.round((Date.now() - new Date(row.timestamp).getTime()) / 1000);
       const { areMarketsClosed } = require('../../../services/price-fetcher');
       const marketsClosed = areMarketsClosed();
-      // When markets are closed, price_log is legitimately stale — the last write
-      // is the final tick before Friday 5pm ET close. Max possible gap ~49h (full weekend).
+      // When markets are closed, price_log is legitimately stale. The last write
+      // is the final tick before the 5pm ET close. A weekend is 49 hours and a
+      // weekend with a market holiday beside it 73, so yellow runs to 76.
       const greenCap = marketsClosed ? 4 * 3600 : 120;
-      const yellowCap = marketsClosed ? 52 * 3600 : 300;
+      const yellowCap = marketsClosed ? 76 * 3600 : 300;
       const status = ageSec < greenCap ? 'green' : ageSec < yellowCap ? 'yellow' : 'red';
       return {
         status,

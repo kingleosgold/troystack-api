@@ -1089,3 +1089,143 @@ test('a Saturday fetch logs nothing to price_log', async (t) => {
   await fetcher.fetchLiveSpotPrices();
   assert.deepStrictEqual(db.logged, []);
 });
+
+// ---------- market holidays ----------
+
+test('the metals markets close for New Year, Good Friday and Christmas, moved off weekends the way CME does', () => {
+  const { isMarketHoliday } = loadWith('services/price-fetcher', { supabase: priceLogDb(), axios: fakeAxios({}) });
+  const day = (s) => Date.parse(`${s}T00:00:00Z`);
+  const closed = [
+    '2026-12-25', '2027-01-01', // both on a Friday
+    '2026-04-03', '2027-03-26', '2025-04-18', '2024-03-29', // Good Fridays
+    '2021-12-24', '2027-12-24', // Christmas on a Saturday closes the Friday before
+    '2022-12-26', '2023-01-02', // Christmas and New Year's Day on a Sunday close the Monday after
+    '2025-12-25', '2026-01-01', // midweek
+  ];
+  const open = [
+    '2026-12-24', '2026-12-31', '2026-12-28', // around this year's
+    '2022-01-01', '2021-12-31', // New Year's Day on a Saturday closes nothing
+    '2026-04-06', '2026-11-26', '2026-07-03', // Easter Monday, Thanksgiving and July 4th only halt early
+  ];
+  for (const s of closed) assert.strictEqual(isMarketHoliday(day(s)), true, s);
+  for (const s of open) assert.strictEqual(isMarketHoliday(day(s)), false, s);
+});
+
+test('a market holiday is closed from 5 PM the day before until 6 PM on the day', () => {
+  const { areMarketsClosed } = loadWith('services/price-fetcher', { supabase: priceLogDb(), axios: fakeAxios({}) });
+  const cases = [
+    ['2026-12-24T21:59:00Z', false], // Thursday 4:59 PM, Christmas Eve
+    ['2026-12-24T22:00:00Z', true], // Thursday 5 PM
+    ['2026-12-25T15:00:00Z', true], // Christmas, a Friday
+    ['2026-12-26T15:00:00Z', true], // the weekend
+    ['2026-12-27T23:00:00Z', false], // Sunday 6 PM
+    ['2026-12-31T21:30:00Z', false], // New Year's Eve 4:30 PM
+    ['2026-12-31T22:30:00Z', true],
+    ['2027-01-01T22:30:00Z', true], // New Year's Day 5:30 PM, the weekend after it
+    ['2025-12-24T22:30:00Z', true], // a Wednesday before a Thursday Christmas
+    ['2025-12-25T22:59:00Z', true], // Christmas 5:59 PM
+    ['2025-12-25T23:00:00Z', false], // Christmas 6 PM opens Friday's session
+    ['2022-12-25T23:30:00Z', true], // Sunday evening before a Monday holiday
+    ['2022-12-26T23:00:00Z', false], // Monday 6 PM
+    ['2026-12-22T22:30:00Z', false], // an ordinary Tuesday evening stays open
+  ];
+  for (const [now, want] of cases) assert.strictEqual(areMarketsClosed(new Date(now)), want, now);
+});
+
+test('the reference session skips a market holiday like a weekend day', () => {
+  const { getReferenceSession } = loadWith('services/price-fetcher', { supabase: priceLogDb(), axios: fakeAxios({}) });
+  const at = (iso) => getReferenceSession(Date.parse(iso));
+  const cases = [
+    // Christmas Eve's session measures from Wednesday's.
+    ['2026-12-24T15:00:00Z', '2026-12-23', '2026-12-22T23:00:00.000Z', '2026-12-23T23:00:00.000Z'],
+    // Christmas and the weekend after keep Thursday's move.
+    ['2026-12-24T23:30:00Z', '2026-12-23', '2026-12-22T23:00:00.000Z', '2026-12-23T23:00:00.000Z'],
+    ['2026-12-25T15:00:00Z', '2026-12-23', '2026-12-22T23:00:00.000Z', '2026-12-23T23:00:00.000Z'],
+    ['2026-12-26T15:00:00Z', '2026-12-23', '2026-12-22T23:00:00.000Z', '2026-12-23T23:00:00.000Z'],
+    // Sunday evening and Monday measure from Thursday's, since Friday never traded.
+    ['2026-12-27T23:30:00Z', '2026-12-24', '2026-12-23T23:00:00.000Z', '2026-12-24T23:00:00.000Z'],
+    ['2026-12-28T15:00:00Z', '2026-12-24', '2026-12-23T23:00:00.000Z', '2026-12-24T23:00:00.000Z'],
+    // Monday the 4th measures from Thursday the 31st.
+    ['2027-01-04T15:00:00Z', '2026-12-31', '2026-12-30T23:00:00.000Z', '2026-12-31T23:00:00.000Z'],
+    // A Friday after a Thursday Christmas measures from Wednesday's, and its session opened Christmas evening.
+    ['2025-12-26T15:00:00Z', '2025-12-24', '2025-12-23T23:00:00.000Z', '2025-12-24T23:00:00.000Z'],
+    ['2025-12-29T15:00:00Z', '2025-12-26', '2025-12-25T23:00:00.000Z', '2025-12-26T23:00:00.000Z'],
+    // Tuesday after a Monday holiday measures from the Friday before it.
+    ['2022-12-27T15:00:00Z', '2022-12-23', '2022-12-22T23:00:00.000Z', '2022-12-23T23:00:00.000Z'],
+    // The Monday after Good Friday measures from Thursday, in daylight time.
+    ['2026-04-06T14:00:00Z', '2026-04-02', '2026-04-01T22:00:00.000Z', '2026-04-02T22:00:00.000Z'],
+  ];
+  for (const [now, date, start, end] of cases) {
+    assert.deepStrictEqual(at(now), { date, start, end }, now);
+  }
+});
+
+test("Christmas Eve's last afternoon reading is kept as the close and served through Christmas and the weekend", async (t) => {
+  const db = priceLogDb([row('2026-12-23T21:55:00.000Z', 4400, 70)]); // Wednesday's session
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-24T21:30:00Z') }); // Thursday, 4:30 PM in New York
+  const state = { quotes: { 'GC=F': 4444, 'SI=F': 71, 'PL=F': 1550, 'PA=F': 1100 } };
+  const fetcher = loadWith('services/price-fetcher', { supabase: db, axios: switchableAxios(state) });
+  await fetcher.fetchLiveSpotPrices();
+  await settle();
+
+  for (const now of ['2026-12-24T22:30:00Z', '2026-12-25T16:00:00Z', '2026-12-26T16:00:00Z', '2026-12-27T22:00:00Z']) {
+    t.mock.timers.setTime(Date.parse(now));
+    const spot = await fetcher.getSpotPrices();
+    assert.strictEqual(spot.marketsClosed, true, now);
+    assert.strictEqual(spot.source, 'yahoo_finance (friday-close)', now);
+    assert.strictEqual(spot.prices.gold, 4444, now);
+    assert.strictEqual(spot.quotedAt, '2026-12-24T21:30:00.000Z', `${now} says when Thursday's close was read`);
+    assert.strictEqual(spot.change.gold.prevClose, 4400, `${now} keeps Thursday's move`);
+    assert.strictEqual(fetcher.getPriceSnapshot().prices.gold, 4444, now);
+  }
+});
+
+test('an ordinary Thursday afternoon reading is not saved as the close', async (t) => {
+  const db = priceLogDb([row('2026-12-16T21:55:00.000Z', 4400, 70)]);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-17T21:30:00Z') }); // Thursday, 4:30 PM
+  const state = { quotes: { 'GC=F': 4444, 'SI=F': 71, 'PL=F': 1550, 'PA=F': 1100 } };
+  const fetcher = loadWith('services/price-fetcher', { supabase: db, axios: switchableAxios(state) });
+  await fetcher.fetchLiveSpotPrices();
+  await settle();
+  t.mock.timers.setTime(Date.parse('2026-12-17T22:30:00Z')); // 5:30 PM, still open
+  const spot = await fetcher.getSpotPrices();
+  assert.strictEqual(spot.marketsClosed, false);
+  assert.strictEqual(spot.source, 'yahoo_finance');
+});
+
+test("a restart on Christmas passes over the close kept from the weekend before and reads Thursday's prices", async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse('2026-12-25T15:00:00Z') }); // Christmas, 10 AM in New York
+  const lastWeek = {
+    prices: { gold: 4000, silver: 60, platinum: 1500, palladium: 1000 },
+    source: 'yahoo_finance', quotedAt: '2026-12-18T21:59:00.000Z', timestamp: '2026-12-18T21:59:00.000Z',
+    change: { gold: { percent: 1 }, silver: {}, platinum: {}, palladium: {}, source: 'calculated' },
+  };
+  const db = fridayCloseDb(lastWeek);
+  const fetcher = loadWith('services/price-fetcher', { supabase: db, axios: fakeAxios({ ...FRIDAY_QUOTES, 'GC=F': 4444 }) });
+  await fetcher.initPriceFetcher();
+  await settle();
+
+  assert.strictEqual(fetcher.getPriceSnapshot().prices.gold, 4444, 'not the Dec 18 close');
+  const spot = await fetcher.getSpotPrices();
+  assert.strictEqual(spot.marketsClosed, true);
+  assert.strictEqual(spot.prices.gold, 4444);
+  assert.notStrictEqual(spot.quotedAt, lastWeek.quotedAt);
+  await settle();
+  assert.strictEqual(db.stored().prices.gold, 4444, 'the fresh read replaces the stored close');
+});
+
+test("a weekend restart keeps Friday's stored close", async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse('2026-12-19T16:00:00Z') }); // Saturday noon
+  const friday = {
+    prices: { gold: 4000, silver: 60, platinum: 1500, palladium: 1000 },
+    source: 'yahoo_finance', quotedAt: '2026-12-18T21:59:00.000Z', timestamp: '2026-12-18T21:59:00.000Z',
+    change: { gold: { percent: 1 }, silver: {}, platinum: {}, palladium: {}, source: 'calculated' },
+  };
+  const db = fridayCloseDb(friday);
+  const fetcher = loadWith('services/price-fetcher', { supabase: db, axios: fakeAxios({ ...FRIDAY_QUOTES, 'GC=F': 4444 }) });
+  await fetcher.initPriceFetcher();
+  await settle();
+  const spot = await fetcher.getSpotPrices();
+  assert.strictEqual(spot.prices.gold, 4000);
+  assert.strictEqual(spot.quotedAt, '2026-12-18T21:59:00.000Z');
+});

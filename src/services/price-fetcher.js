@@ -38,30 +38,77 @@ let previousDayPrices = { gold: 0, silver: 0, platinum: 0, palladium: 0, date: n
 /**
  * Check if precious metals markets are currently closed.
  * Markets open: Sunday 6pm ET through Friday 5pm ET.
- * Markets closed: Friday 5pm ET through Sunday 6pm ET.
+ * Markets closed: Friday 5pm ET through Sunday 6pm ET, and on a market
+ * holiday from 5pm ET the day before it until 6pm ET on the day itself.
  */
-const marketFmt = new Intl.DateTimeFormat('en-US', {
-  timeZone: 'America/New_York',
-  weekday: 'short',
-  hour: 'numeric',
-  hourCycle: 'h23',
-});
-
 function areMarketsClosed(at = new Date()) {
-  const parts = {};
-  for (const p of marketFmt.formatToParts(at)) {
-    parts[p.type] = p.value;
-  }
-
-  const dayMap = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
-  const dayOfWeek = dayMap[parts.weekday];
-  const hour = parseInt(parts.hour, 10);
+  const now = etParts(at.getTime());
+  const today = Date.UTC(now.year, now.month - 1, now.day);
+  const dayOfWeek = new Date(today).getUTCDay();
+  const hour = now.hour;
 
   return (
     dayOfWeek === 6 ||
     (dayOfWeek === 0 && hour < 18) ||
-    (dayOfWeek === 5 && hour >= 17)
+    (dayOfWeek === 5 && hour >= 17) ||
+    (isMarketHoliday(today) && hour < 18) ||
+    (hour >= 17 && isMarketHoliday(today + DAY_MS))
   );
+}
+
+// ============================================
+// MARKET HOLIDAYS
+// ============================================
+
+// COMEX and NYMEX metals don't trade at all on New Year's Day, Good Friday
+// and Christmas. A Christmas on Saturday closes the Friday before it and one
+// on Sunday the Monday after. A New Year's Day on Sunday closes the Monday
+// after, and one on Saturday closes nothing. Other US holidays only halt
+// early, so they count as trading days. Each day is a UTC midnight standing
+// for a calendar day in New York.
+const DAY_MS = 86400 * 1000;
+
+// Easter Sunday in the Gregorian calendar, by the anonymous algorithm.
+function easterSunday(year) {
+  const a = year % 19;
+  const b = Math.floor(year / 100);
+  const c = year % 100;
+  const d = Math.floor(b / 4);
+  const e = b % 4;
+  const f = Math.floor((b + 8) / 25);
+  const g = Math.floor((b - f + 1) / 3);
+  const h = (19 * a + b - d - g + 15) % 30;
+  const i = Math.floor(c / 4);
+  const k = c % 4;
+  const l = (32 + 2 * e + 2 * i - h - k) % 7;
+  const m = Math.floor((a + 11 * h + 22 * l) / 451);
+  const month = Math.floor((h + l - 7 * m + 114) / 31);
+  const day = ((h + l - 7 * m + 114) % 31) + 1;
+  return Date.UTC(year, month - 1, day);
+}
+
+// The day a fixed-date holiday is kept on, or null when it falls on a
+// Saturday and nothing closes for it.
+function observed(dayMs, saturdayMovesToFriday) {
+  const dow = new Date(dayMs).getUTCDay();
+  if (dow === 0) return dayMs + DAY_MS;
+  if (dow === 6) return saturdayMovesToFriday ? dayMs - DAY_MS : null;
+  return dayMs;
+}
+
+function isMarketHoliday(dayMs) {
+  const year = new Date(dayMs).getUTCFullYear();
+  return (
+    dayMs === observed(Date.UTC(year, 0, 1), false) ||
+    dayMs === easterSunday(year) - 2 * DAY_MS ||
+    dayMs === observed(Date.UTC(year, 11, 25), true)
+  );
+}
+
+// A weekday the markets trade.
+function isTradingDay(dayMs) {
+  const dow = new Date(dayMs).getUTCDay();
+  return dow !== 0 && dow !== 6 && !isMarketHoliday(dayMs);
 }
 
 // ============================================
@@ -110,24 +157,22 @@ function etWallToUtc(year, month, day, hour) {
  * started and ended, plus its trade date in New York. After 6 PM ET a new
  * session has begun, so the one that just closed is the reference. From
  * Friday's close through Sunday's open the reference stays the one before
- * Friday's, so the weekend keeps showing Friday's move.
+ * Friday's, so the weekend keeps showing Friday's move. A market holiday is
+ * skipped the same way.
  */
 function getReferenceSession(nowMs = Date.now()) {
   const now = etParts(nowMs);
   // The trade date of the session in progress, or of Friday's over a weekend.
   // Each date is a UTC midnight standing for a calendar day in New York.
-  const dayMs = 86400 * 1000;
+  // A market holiday counts like a weekend day, so its closure keeps showing
+  // the move of the last session that traded.
   let trade = Date.UTC(now.year, now.month - 1, now.day);
-  if (now.hour >= SESSION_START_HOUR_ET) trade += dayMs;
-  const tradeDow = new Date(trade).getUTCDay();
-  if (tradeDow === 6) trade -= dayMs;
-  else if (tradeDow === 0) trade -= 2 * dayMs;
+  if (now.hour >= SESSION_START_HOUR_ET) trade += DAY_MS;
+  while (!isTradingDay(trade)) trade -= DAY_MS;
 
-  // The trading day before it, skipping the weekend.
-  let ref = trade - dayMs;
-  const refDow = new Date(ref).getUTCDay();
-  if (refDow === 0) ref -= 2 * dayMs;
-  else if (refDow === 6) ref -= dayMs;
+  // The trading day before it, skipping weekends and market holidays.
+  let ref = trade - DAY_MS;
+  while (!isTradingDay(ref)) ref -= DAY_MS;
 
   const d = new Date(ref);
   const y = d.getUTCFullYear();
@@ -295,6 +340,18 @@ async function loadFridayClose() {
 
 function getFridayClose() {
   return fridayCloseData;
+}
+
+// The kept close, when it belongs to the closure under way. A close read
+// before the last trading day ended its session (one from the closure
+// before, when the save ahead of a holiday never ran) is a week old, so it's
+// passed over and the caller reads the prices fresh.
+function getCurrentClose(at = Date.now()) {
+  const close = fridayCloseData;
+  if (!close) return null;
+  const readAt = Date.parse(fridayQuotedAt(close) || close.savedAt || close.timestamp || '');
+  if (!(readAt >= Date.parse(getReferenceSession(at).end))) return null;
+  return close;
 }
 
 // When a saved Friday close's prices were read live. A close saved before
@@ -567,14 +624,16 @@ async function fetchLiveSpotPricesNow(generation) {
 
     console.log(`   Prices updated: Gold $${fetched.gold}, Silver $${fetched.silver} [${fetched.source}]${marketsClosed ? ' [MARKETS CLOSED]' : ''}`);
 
-    // Save as Friday close if it's Friday afternoon (after 4pm ET). Not once
-    // markets close at 5, though. A fetch then (a deploy on Friday evening
-    // runs one) read nothing that traded, and the close it replaced was.
-    const fridayParts = {};
-    for (const p of marketFmt.formatToParts(readAt)) fridayParts[p.type] = p.value;
-    const fridayDayMap = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
-    if (!marketsClosed && fridayDayMap[fridayParts.weekday] === 5 && parseInt(fridayParts.hour) >= 16) {
-      console.log('   Friday afternoon — saving as Friday close');
+    // Save as Friday close if it's Friday afternoon (after 4pm ET), or the
+    // afternoon before a market holiday, whose close is served the same way
+    // until the markets open again. Not once markets close at 5, though. A
+    // fetch then (a deploy on Friday evening runs one) read nothing that
+    // traded, and the close it replaced was.
+    const readParts = etParts(readAt.getTime());
+    const readDay = Date.UTC(readParts.year, readParts.month - 1, readParts.day);
+    const closesAfterToday = new Date(readDay).getUTCDay() === 5 || isMarketHoliday(readDay + DAY_MS);
+    if (!marketsClosed && closesAfterToday && readParts.hour >= 16) {
+      console.log('   Last afternoon before a closure — saving as Friday close');
       saveFridayClose({
         prices: spotPriceCache.prices,
         timestamp: spotPriceCache.lastUpdated.toISOString(),
@@ -711,12 +770,15 @@ async function getSpotPrices() {
 
   // If markets closed, return Friday close data if available
   if (marketsClosed) {
-    let friday = getFridayClose();
+    let friday = getCurrentClose();
 
-    // If no Friday close but we have cached data, save it as Friday close.
-    // Not before the startup read of the stored close is back, though. The
-    // cache was read later, so it would win over the stored close, and its
-    // change, measured against Friday's own last price, reads as a flat day.
+    // If there's no close for this closure but we have cached data, save it
+    // as the close. Not before the startup read of the stored close is back,
+    // though. A close from the last trading day may be on its way, and the
+    // cache, read later, would win over it. Once the stored close is in and
+    // is older than the last trading day, the cache replaces it. Its change
+    // measures from the session before the last trading day, so it carries
+    // that day's move.
     if (!friday && spotPriceCache.lastUpdated && storedCloseLoaded) {
       saveFridayClose({
         prices: spotPriceCache.prices,
@@ -726,7 +788,7 @@ async function getSpotPrices() {
         change: spotPriceCache.change,
         live: spotPriceCache.live,
       });
-      friday = getFridayClose();
+      friday = getCurrentClose();
     }
 
     // A close's timestamp is when its fetch finished, which can be just past
@@ -803,7 +865,7 @@ function getCachedPrices() {
  * before it was kept has none, and every metal counts as live then.
  */
 function getPriceSnapshot() {
-  const friday = areMarketsClosed() ? getFridayClose() : null;
+  const friday = areMarketsClosed() ? getCurrentClose() : null;
   if (friday && friday.prices) {
     return {
       prices: { ...friday.prices },
@@ -844,6 +906,7 @@ module.exports = {
   fetchLiveSpotPrices,
   initPriceFetcher,
   areMarketsClosed,
+  isMarketHoliday,
   logPriceToSupabase,
   fetchFromYahooFinance,
   getReferenceSession,
