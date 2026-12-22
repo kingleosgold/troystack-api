@@ -342,6 +342,18 @@ function getFridayClose() {
   return fridayCloseData;
 }
 
+// The kept close, when it belongs to the closure under way. A close read
+// before the last trading day ended its session (one from the closure
+// before, when the save ahead of a holiday never ran) is a week old, so it's
+// passed over and the caller reads the prices fresh.
+function getCurrentClose(at = Date.now()) {
+  const close = fridayCloseData;
+  if (!close) return null;
+  const readAt = Date.parse(fridayQuotedAt(close) || close.savedAt || close.timestamp || '');
+  if (!(readAt >= Date.parse(getReferenceSession(at).end))) return null;
+  return close;
+}
+
 // When a saved Friday close's prices were read live. A close saved before
 // quotedAt was kept has only the time it was saved. That's the same time
 // when its source was live, and unknown when it was a fallback.
@@ -758,12 +770,15 @@ async function getSpotPrices() {
 
   // If markets closed, return Friday close data if available
   if (marketsClosed) {
-    let friday = getFridayClose();
+    let friday = getCurrentClose();
 
-    // If no Friday close but we have cached data, save it as Friday close.
-    // Not before the startup read of the stored close is back, though. The
-    // cache was read later, so it would win over the stored close, and its
-    // change, measured against Friday's own last price, reads as a flat day.
+    // If there's no close for this closure but we have cached data, save it
+    // as the close. Not before the startup read of the stored close is back,
+    // though. A close from the last trading day may be on its way, and the
+    // cache, read later, would win over it. Once the stored close is in and
+    // is older than the last trading day, the cache replaces it. Its change
+    // measures from the session before the last trading day, so it carries
+    // that day's move.
     if (!friday && spotPriceCache.lastUpdated && storedCloseLoaded) {
       saveFridayClose({
         prices: spotPriceCache.prices,
@@ -773,7 +788,7 @@ async function getSpotPrices() {
         change: spotPriceCache.change,
         live: spotPriceCache.live,
       });
-      friday = getFridayClose();
+      friday = getCurrentClose();
     }
 
     // A close's timestamp is when its fetch finished, which can be just past
@@ -850,7 +865,7 @@ function getCachedPrices() {
  * before it was kept has none, and every metal counts as live then.
  */
 function getPriceSnapshot() {
-  const friday = areMarketsClosed() ? getFridayClose() : null;
+  const friday = areMarketsClosed() ? getCurrentClose() : null;
   if (friday && friday.prices) {
     return {
       prices: { ...friday.prices },

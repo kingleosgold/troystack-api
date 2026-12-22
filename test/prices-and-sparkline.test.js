@@ -1192,3 +1192,40 @@ test('an ordinary Thursday afternoon reading is not saved as the close', async (
   assert.strictEqual(spot.marketsClosed, false);
   assert.strictEqual(spot.source, 'yahoo_finance');
 });
+
+test("a restart on Christmas passes over the close kept from the weekend before and reads Thursday's prices", async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse('2026-12-25T15:00:00Z') }); // Christmas, 10 AM in New York
+  const lastWeek = {
+    prices: { gold: 4000, silver: 60, platinum: 1500, palladium: 1000 },
+    source: 'yahoo_finance', quotedAt: '2026-12-18T21:59:00.000Z', timestamp: '2026-12-18T21:59:00.000Z',
+    change: { gold: { percent: 1 }, silver: {}, platinum: {}, palladium: {}, source: 'calculated' },
+  };
+  const db = fridayCloseDb(lastWeek);
+  const fetcher = loadWith('services/price-fetcher', { supabase: db, axios: fakeAxios({ ...FRIDAY_QUOTES, 'GC=F': 4444 }) });
+  await fetcher.initPriceFetcher();
+  await settle();
+
+  assert.strictEqual(fetcher.getPriceSnapshot().prices.gold, 4444, 'not the Dec 18 close');
+  const spot = await fetcher.getSpotPrices();
+  assert.strictEqual(spot.marketsClosed, true);
+  assert.strictEqual(spot.prices.gold, 4444);
+  assert.notStrictEqual(spot.quotedAt, lastWeek.quotedAt);
+  await settle();
+  assert.strictEqual(db.stored().prices.gold, 4444, 'the fresh read replaces the stored close');
+});
+
+test("a weekend restart keeps Friday's stored close", async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse('2026-12-19T16:00:00Z') }); // Saturday noon
+  const friday = {
+    prices: { gold: 4000, silver: 60, platinum: 1500, palladium: 1000 },
+    source: 'yahoo_finance', quotedAt: '2026-12-18T21:59:00.000Z', timestamp: '2026-12-18T21:59:00.000Z',
+    change: { gold: { percent: 1 }, silver: {}, platinum: {}, palladium: {}, source: 'calculated' },
+  };
+  const db = fridayCloseDb(friday);
+  const fetcher = loadWith('services/price-fetcher', { supabase: db, axios: fakeAxios({ ...FRIDAY_QUOTES, 'GC=F': 4444 }) });
+  await fetcher.initPriceFetcher();
+  await settle();
+  const spot = await fetcher.getSpotPrices();
+  assert.strictEqual(spot.prices.gold, 4000);
+  assert.strictEqual(spot.quotedAt, '2026-12-18T21:59:00.000Z');
+});
