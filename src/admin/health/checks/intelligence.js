@@ -32,10 +32,20 @@ module.exports = [
     id: 'intelligence_youtube_status',
     category: 'intelligence',
     label: 'YouTube Intelligence',
+    // The scraper runs every 4 hours over 14 channels. Many videos have no
+    // transcript, so a quiet day is a warning and three quiet days are red.
     async run() {
+      const { data, error } = await supabase.from('troy_intelligence')
+        .select('created_at').eq('source_type', 'youtube')
+        .order('created_at', { ascending: false }).limit(1);
+      if (error) return { status: 'red', details: error.message };
+      if (!data || !data.length) return { status: 'yellow', details: 'no youtube rows yet' };
+      const ageH = (Date.now() - new Date(data[0].created_at).getTime()) / 3600000;
+      const status = ageH < 24 ? 'green' : ageH < 72 ? 'yellow' : 'red';
       return {
-        status: 'red',
-        details: 'Known broken: ESM import failure in youtube-transcript package. See handoff April 17.',
+        status,
+        details: `Last row ${ageH.toFixed(1)}h ago`,
+        metric: { value: Number(ageH.toFixed(1)), unit: 'h', label: 'YouTube freshness' },
       };
     },
   }),

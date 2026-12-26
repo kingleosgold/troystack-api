@@ -13,6 +13,8 @@
 const axios = require('axios');
 const supabase = require('../lib/supabase');
 const { callGemini, MODELS } = require('./ai-router');
+const { loadYoutubeTranscript } = require('./youtube-transcript-loader');
+const { fetchLatestVideos, isRateLimited } = require('./youtube-feed');
 
 // ============================================
 // CHANNEL / ACCOUNT / SUBREDDIT LISTS
@@ -87,6 +89,28 @@ function rememberSkipped(sourceUrl) {
   skippedUrls.add(sourceUrl);
 }
 
+// A YouTube video can lack captions for a while after upload, and the
+// library reports a 429 or a consent page the same way. So a video without
+// a usable transcript is retried after a day instead of skipped for good.
+const YT_RETRY_MS = 24 * 3600 * 1000;
+const ytSkipped = new Map(); // video URL -> time it was skipped
+
+function ytRecentlySkipped(videoUrl, now = Date.now()) {
+  const at = ytSkipped.get(videoUrl);
+  if (at === undefined) return false;
+  if (now - at < YT_RETRY_MS) return true;
+  ytSkipped.delete(videoUrl);
+  return false;
+}
+
+function ytRememberSkipped(videoUrl, now = Date.now()) {
+  ytSkipped.delete(videoUrl);
+  if (ytSkipped.size >= SKIPPED_LIMIT) {
+    ytSkipped.delete(ytSkipped.keys().next().value);
+  }
+  ytSkipped.set(videoUrl, now);
+}
+
 /**
  * Save extracted intelligence to the troy_intelligence table.
  */
@@ -100,39 +124,39 @@ async function saveIntelligence(entry) {
 // ============================================
 
 async function scrapeYouTubeChannels() {
-  const YOUTUBE_API_KEY = process.env.YOUTUBE_API_KEY;
-  if (!YOUTUBE_API_KEY) {
+  // The feed needs no key, but the key being set stays the switch that turns
+  // this scraper on, as it was before.
+  if (!process.env.YOUTUBE_API_KEY) {
     console.log('📡 [Intelligence Scraper] YouTube API key not configured, skipping');
     return { scraped: 0, errors: 0 };
   }
 
-  const { YoutubeTranscript } = await import('youtube-transcript');
+  const YoutubeTranscript = await loadYoutubeTranscript();
   let scraped = 0;
   let errors = 0;
 
+  let rateLimited = false;
+
   for (const channel of YOUTUBE_CHANNELS) {
+    if (rateLimited) break;
     try {
-      // Get latest videos from channel
-      const searchUrl = `https://www.googleapis.com/youtube/v3/search?part=snippet&channelId=${channel.id}&order=date&maxResults=3&type=video&key=${YOUTUBE_API_KEY}`;
-      const { data } = await axios.get(searchUrl, { timeout: 10000 });
+      // Latest uploads from the channel's free feed, so no API quota is spent
+      const videos = await fetchLatestVideos(channel.id, 3);
 
-      for (const item of (data.items || [])) {
-        const videoId = item.id?.videoId;
-        if (!videoId) continue;
-
+      for (const { videoId, title } of videos) {
         const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
-        if (await alreadyProcessed(videoUrl)) continue;
+        if (ytRecentlySkipped(videoUrl) || await alreadyProcessed(videoUrl)) continue;
 
         try {
           // Fetch auto-generated transcript
           const segments = await YoutubeTranscript.fetchTranscript(videoId);
           const transcript = segments.map(s => s.text).join(' ').substring(0, 3000);
 
-          if (transcript.length < 50) continue; // too short to be useful
+          if (transcript.length < 50) { ytRememberSkipped(videoUrl); continue; } // too short to be useful
 
           // Extract via Gemini
           const raw = await callGemini(MODELS.flash, EXTRACTION_PROMPT,
-            `Source: ${channel.name} (YouTube)\nTitle: ${item.snippet?.title}\nTranscript:\n${transcript}`,
+            `Source: ${channel.name} (YouTube)\nTitle: ${title}\nTranscript:\n${transcript}`,
             { temperature: 0.2, maxOutputTokens: 1024, thinking: false });
 
           const extracted = parseExtraction(raw);
@@ -151,11 +175,19 @@ async function scrapeYouTubeChannels() {
           });
 
           scraped++;
-          console.log(`📡 [YouTube] Processed: "${item.snippet?.title?.substring(0, 50)}" (${channel.name})`);
+          console.log(`📡 [YouTube] Processed: "${title.substring(0, 50)}" (${channel.name})`);
         } catch (vidErr) {
-          // Transcript not available is common — don't log as error
-          if (vidErr.message?.includes('Transcript') || vidErr.message?.includes('captcha')) {
+          if (isRateLimited(vidErr)) {
+            // Stop the run so the IP isn't pushed further into a captcha wall
+            console.error(`📡 [YouTube] Rate limited, stopping this run`);
+            errors++;
+            rateLimited = true;
+            break;
+          }
+          // Transcript not available is common, so don't log it as an error
+          if (vidErr.message?.includes('Transcript')) {
             console.log(`📡 [YouTube] No transcript: ${videoId} (${channel.name})`);
+            ytRememberSkipped(videoUrl);
           } else {
             console.error(`📡 [YouTube] Video error ${videoId}: ${vidErr.message}`);
             errors++;
@@ -168,6 +200,7 @@ async function scrapeYouTubeChannels() {
     } catch (chErr) {
       console.error(`📡 [YouTube] Channel error (${channel.name}): ${chErr.message}`);
       errors++;
+      if (isRateLimited(chErr)) rateLimited = true;
     }
   }
 
@@ -369,6 +402,9 @@ module.exports = {
   scrapeReddit,
   getTopIntelligence,
   _skippedUrls: skippedUrls, // for tests
+  _ytRecentlySkipped: ytRecentlySkipped, // for tests
+  _ytRememberSkipped: ytRememberSkipped, // for tests
+  _ytSkipped: ytSkipped, // for tests
   YOUTUBE_CHANNELS,
   TWITTER_ACCOUNTS,
   REDDIT_SUBREDDITS,
