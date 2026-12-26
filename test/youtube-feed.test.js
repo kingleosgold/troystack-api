@@ -48,6 +48,14 @@ test('decodes entities in titles and keeps numeric titles as text', () => {
   assert.strictEqual(got[1].title, '2027');
 });
 
+test('keeps titles and ids exactly as written, never as numbers', () => {
+  const got = parseChannelFeed(feed(entry('12345678901', '007'), entry('bbbbbbbbbbb', '1.50')), 3);
+  assert.deepStrictEqual(got, [
+    { videoId: '12345678901', title: '007' },
+    { videoId: 'bbbbbbbbbbb', title: '1.50' },
+  ]);
+});
+
 test('skips entries without a valid video id', () => {
   const xml = feed(entry('short', 'Bad'), entry('aaaaaaaaaaa', 'Good'));
   assert.deepStrictEqual(parseChannelFeed(xml, 3), [{ videoId: 'aaaaaaaaaaa', title: 'Good' }]);
@@ -73,6 +81,9 @@ test('a captcha or too-many-requests error counts as rate limited', () => {
   assert.ok(isRateLimited(new Error('[YoutubeTranscript] 🚨 YouTube is receiving too many requests from this IP and now requires solving a captcha to continue')));
   assert.ok(!isRateLimited(new Error('[YoutubeTranscript] 🚨 Transcript is disabled on this video')));
   assert.ok(!isRateLimited(undefined));
+  const http429 = new Error('Request failed with status code 429');
+  http429.response = { status: 429 };
+  assert.ok(isRateLimited(http429));
 });
 
 test('the scraper no longer calls search.list', () => {

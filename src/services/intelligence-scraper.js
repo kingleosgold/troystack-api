@@ -89,6 +89,28 @@ function rememberSkipped(sourceUrl) {
   skippedUrls.add(sourceUrl);
 }
 
+// A YouTube video can lack captions for a while after upload, and the
+// library reports a 429 or a consent page the same way. So a video without
+// a usable transcript is retried after a day instead of skipped for good.
+const YT_RETRY_MS = 24 * 3600 * 1000;
+const ytSkipped = new Map(); // video URL -> time it was skipped
+
+function ytRecentlySkipped(videoUrl, now = Date.now()) {
+  const at = ytSkipped.get(videoUrl);
+  if (at === undefined) return false;
+  if (now - at < YT_RETRY_MS) return true;
+  ytSkipped.delete(videoUrl);
+  return false;
+}
+
+function ytRememberSkipped(videoUrl, now = Date.now()) {
+  ytSkipped.delete(videoUrl);
+  if (ytSkipped.size >= SKIPPED_LIMIT) {
+    ytSkipped.delete(ytSkipped.keys().next().value);
+  }
+  ytSkipped.set(videoUrl, now);
+}
+
 /**
  * Save extracted intelligence to the troy_intelligence table.
  */
@@ -123,14 +145,14 @@ async function scrapeYouTubeChannels() {
 
       for (const { videoId, title } of videos) {
         const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
-        if (skippedUrls.has(videoUrl) || await alreadyProcessed(videoUrl)) continue;
+        if (ytRecentlySkipped(videoUrl) || await alreadyProcessed(videoUrl)) continue;
 
         try {
           // Fetch auto-generated transcript
           const segments = await YoutubeTranscript.fetchTranscript(videoId);
           const transcript = segments.map(s => s.text).join(' ').substring(0, 3000);
 
-          if (transcript.length < 50) { rememberSkipped(videoUrl); continue; } // too short to be useful
+          if (transcript.length < 50) { ytRememberSkipped(videoUrl); continue; } // too short to be useful
 
           // Extract via Gemini
           const raw = await callGemini(MODELS.flash, EXTRACTION_PROMPT,
@@ -165,7 +187,7 @@ async function scrapeYouTubeChannels() {
           // Transcript not available is common, so don't log it as an error
           if (vidErr.message?.includes('Transcript')) {
             console.log(`📡 [YouTube] No transcript: ${videoId} (${channel.name})`);
-            rememberSkipped(videoUrl);
+            ytRememberSkipped(videoUrl);
           } else {
             console.error(`📡 [YouTube] Video error ${videoId}: ${vidErr.message}`);
             errors++;
@@ -178,6 +200,7 @@ async function scrapeYouTubeChannels() {
     } catch (chErr) {
       console.error(`📡 [YouTube] Channel error (${channel.name}): ${chErr.message}`);
       errors++;
+      if (isRateLimited(chErr)) rateLimited = true;
     }
   }
 
@@ -379,6 +402,9 @@ module.exports = {
   scrapeReddit,
   getTopIntelligence,
   _skippedUrls: skippedUrls, // for tests
+  _ytRecentlySkipped: ytRecentlySkipped, // for tests
+  _ytRememberSkipped: ytRememberSkipped, // for tests
+  _ytSkipped: ytSkipped, // for tests
   YOUTUBE_CHANNELS,
   TWITTER_ACCOUNTS,
   REDDIT_SUBREDDITS,

@@ -5,7 +5,7 @@
 const axios = require('axios');
 const { XMLParser } = require('fast-xml-parser');
 
-const parser = new XMLParser({ ignoreAttributes: true });
+const parser = new XMLParser({ ignoreAttributes: true, parseTagValue: false });
 
 function feedUrl(channelId) {
   return `https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(channelId)}`;
@@ -40,6 +40,7 @@ async function fetchLatestVideos(channelId, limit = 3, http = axios) {
 
 // YouTube answers a captcha page once an IP sends too many transcript calls.
 function isRateLimited(err) {
+  if (err && err.response && err.response.status === 429) return true;
   return /too many requests|captcha/i.test((err && err.message) || '');
 }
 
