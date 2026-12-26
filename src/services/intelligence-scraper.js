@@ -14,6 +14,7 @@ const axios = require('axios');
 const supabase = require('../lib/supabase');
 const { callGemini, MODELS } = require('./ai-router');
 const { loadYoutubeTranscript } = require('./youtube-transcript-loader');
+const { fetchLatestVideos, isRateLimited } = require('./youtube-feed');
 
 // ============================================
 // CHANNEL / ACCOUNT / SUBREDDIT LISTS
@@ -101,8 +102,9 @@ async function saveIntelligence(entry) {
 // ============================================
 
 async function scrapeYouTubeChannels() {
-  const YOUTUBE_API_KEY = process.env.YOUTUBE_API_KEY;
-  if (!YOUTUBE_API_KEY) {
+  // The feed needs no key, but the key being set stays the switch that turns
+  // this scraper on, as it was before.
+  if (!process.env.YOUTUBE_API_KEY) {
     console.log('📡 [Intelligence Scraper] YouTube API key not configured, skipping');
     return { scraped: 0, errors: 0 };
   }
@@ -111,29 +113,28 @@ async function scrapeYouTubeChannels() {
   let scraped = 0;
   let errors = 0;
 
+  let rateLimited = false;
+
   for (const channel of YOUTUBE_CHANNELS) {
+    if (rateLimited) break;
     try {
-      // Get latest videos from channel
-      const searchUrl = `https://www.googleapis.com/youtube/v3/search?part=snippet&channelId=${channel.id}&order=date&maxResults=3&type=video&key=${YOUTUBE_API_KEY}`;
-      const { data } = await axios.get(searchUrl, { timeout: 10000 });
+      // Latest uploads from the channel's free feed, so no API quota is spent
+      const videos = await fetchLatestVideos(channel.id, 3);
 
-      for (const item of (data.items || [])) {
-        const videoId = item.id?.videoId;
-        if (!videoId) continue;
-
+      for (const { videoId, title } of videos) {
         const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
-        if (await alreadyProcessed(videoUrl)) continue;
+        if (skippedUrls.has(videoUrl) || await alreadyProcessed(videoUrl)) continue;
 
         try {
           // Fetch auto-generated transcript
           const segments = await YoutubeTranscript.fetchTranscript(videoId);
           const transcript = segments.map(s => s.text).join(' ').substring(0, 3000);
 
-          if (transcript.length < 50) continue; // too short to be useful
+          if (transcript.length < 50) { rememberSkipped(videoUrl); continue; } // too short to be useful
 
           // Extract via Gemini
           const raw = await callGemini(MODELS.flash, EXTRACTION_PROMPT,
-            `Source: ${channel.name} (YouTube)\nTitle: ${item.snippet?.title}\nTranscript:\n${transcript}`,
+            `Source: ${channel.name} (YouTube)\nTitle: ${title}\nTranscript:\n${transcript}`,
             { temperature: 0.2, maxOutputTokens: 1024, thinking: false });
 
           const extracted = parseExtraction(raw);
@@ -152,11 +153,19 @@ async function scrapeYouTubeChannels() {
           });
 
           scraped++;
-          console.log(`📡 [YouTube] Processed: "${item.snippet?.title?.substring(0, 50)}" (${channel.name})`);
+          console.log(`📡 [YouTube] Processed: "${title.substring(0, 50)}" (${channel.name})`);
         } catch (vidErr) {
-          // Transcript not available is common — don't log as error
-          if (vidErr.message?.includes('Transcript') || vidErr.message?.includes('captcha')) {
+          if (isRateLimited(vidErr)) {
+            // Stop the run so the IP isn't pushed further into a captcha wall
+            console.error(`📡 [YouTube] Rate limited by YouTube, stopping this run`);
+            errors++;
+            rateLimited = true;
+            break;
+          }
+          // Transcript not available is common, so don't log it as an error
+          if (vidErr.message?.includes('Transcript')) {
             console.log(`📡 [YouTube] No transcript: ${videoId} (${channel.name})`);
+            rememberSkipped(videoUrl);
           } else {
             console.error(`📡 [YouTube] Video error ${videoId}: ${vidErr.message}`);
             errors++;
