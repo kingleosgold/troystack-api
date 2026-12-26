@@ -13,6 +13,7 @@
 const axios = require('axios');
 const supabase = require('../lib/supabase');
 const { callGemini, MODELS } = require('./ai-router');
+const { loadYoutubeTranscript } = require('./youtube-transcript-loader');
 
 // ============================================
 // CHANNEL / ACCOUNT / SUBREDDIT LISTS
@@ -106,7 +107,7 @@ async function scrapeYouTubeChannels() {
     return { scraped: 0, errors: 0 };
   }
 
-  const { YoutubeTranscript } = await import('youtube-transcript');
+  const YoutubeTranscript = await loadYoutubeTranscript();
   let scraped = 0;
   let errors = 0;
 
