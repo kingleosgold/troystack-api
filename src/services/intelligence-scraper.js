@@ -179,7 +179,7 @@ async function scrapeYouTubeChannels() {
         } catch (vidErr) {
           if (isRateLimited(vidErr)) {
             // Stop the run so the IP isn't pushed further into a captcha wall
-            console.error(`📡 [YouTube] Rate limited by YouTube, stopping this run`);
+            console.error(`📡 [YouTube] Rate limited, stopping this run`);
             errors++;
             rateLimited = true;
             break;
