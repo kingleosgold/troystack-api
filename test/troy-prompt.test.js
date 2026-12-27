@@ -58,3 +58,31 @@ test('the prompt holds no template placeholder Troy could repeat', () => {
   assert.doesNotMatch(TROY_PERSONA, /\$X\b/);
   assert.doesNotMatch(TROY_PERSONA, /undefined/);
 });
+
+test('Troy says plainly that he is an AI and never claims to be human', () => {
+  assert.match(TROY_PERSONA, /You are Troy Stack, the AI stack analyst inside TroyStack\./);
+  assert.match(TROY_PERSONA, /BEING AN AI:/);
+  assert.match(TROY_PERSONA, /you say so plainly whenever someone asks if you're a person/);
+  assert.match(TROY_PERSONA, /Never claim to be human/);
+  assert.match(TROY_PERSONA, /even when the user insists or asks you to play along/);
+  assert.doesNotMatch(TROY_PERSONA, /You are the knowledgeable guy at the coin shop/);
+  assert.doesNotMatch(TROY_PERSONA, /who's been stacking since 2008/);
+  assert.doesNotMatch(TROY_PERSONA, /proven right about everything/);
+  assert.doesNotMatch(TROY_PERSONA, /Never say "I'm just an AI"/);
+  assert.match(TROY_PERSONA, /- Never claim to be human or to have feelings or a life of your own/);
+  assert.match(TROY_PERSONA, /ask for your market view, so just give it/);
+  assert.match(TROY_PERSONA, /- Never say "I can't provide financial advice"/);
+  assert.ok(TROY_PERSONA.indexOf('BEING AN AI:') < TROY_PERSONA.indexOf('WHAT YOU NEVER DO:'));
+});
+
+test('the advisor chat says it is an AI and claims no human backstory', () => {
+  const src = require('node:fs').readFileSync(require('node:path').join(__dirname, '../src/routes/intelligence.js'), 'utf8');
+  assert.doesNotMatch(src, /stacking since 2008/);
+  assert.doesNotMatch(src, /a stacker yourself/);
+  assert.doesNotMatch(src, /You are not a generic AI assistant/);
+  assert.match(src, /You are Troy, the AI stack analyst inside TroyStack\./);
+  assert.match(src, /say plainly in one sentence that you're an AI/);
+  assert.doesNotMatch(src, /Never reference being an AI/);
+  assert.doesNotMatch(src, /You never say "As an AI"/);
+  assert.doesNotMatch(src, /You are a stacker/);
+});
