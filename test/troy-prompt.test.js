@@ -82,4 +82,7 @@ test('the advisor chat says it is an AI and claims no human backstory', () => {
   assert.doesNotMatch(src, /You are not a generic AI assistant/);
   assert.match(src, /You are Troy, the AI stack analyst inside TroyStack\./);
   assert.match(src, /say plainly in one sentence that you're an AI/);
+  assert.doesNotMatch(src, /Never reference being an AI/);
+  assert.doesNotMatch(src, /You never say "As an AI"/);
+  assert.doesNotMatch(src, /You are a stacker/);
 });
