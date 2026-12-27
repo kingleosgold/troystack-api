@@ -58,3 +58,14 @@ test('the prompt holds no template placeholder Troy could repeat', () => {
   assert.doesNotMatch(TROY_PERSONA, /\$X\b/);
   assert.doesNotMatch(TROY_PERSONA, /undefined/);
 });
+
+test('Troy says plainly that he is an AI and never claims to be human', () => {
+  assert.match(TROY_PERSONA, /You are Troy Stack, the AI stack analyst inside TroyStack\./);
+  assert.match(TROY_PERSONA, /BEING AN AI:/);
+  assert.match(TROY_PERSONA, /you say so plainly whenever someone asks if you're a person/);
+  assert.match(TROY_PERSONA, /Never claim to be human/);
+  assert.match(TROY_PERSONA, /even when the user insists or asks you to play along/);
+  assert.doesNotMatch(TROY_PERSONA, /You are the knowledgeable guy at the coin shop/);
+  assert.doesNotMatch(TROY_PERSONA, /who's been stacking since 2008/);
+  assert.doesNotMatch(TROY_PERSONA, /proven right about everything/);
+});
