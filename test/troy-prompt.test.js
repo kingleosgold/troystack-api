@@ -86,3 +86,14 @@ test('the advisor chat says it is an AI and claims no human backstory', () => {
   assert.doesNotMatch(src, /You never say "As an AI"/);
   assert.doesNotMatch(src, /You are a stacker/);
 });
+
+test('Stack Signal posts and the MCP chat claim no human life', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const signal = fs.readFileSync(path.join(__dirname, '../src/services/stack-signal-processor.js'), 'utf8');
+  assert.doesNotMatch(signal, /stacking since 2008/);
+  assert.match(signal, /You're an AI analyst who reads the metals market/);
+  assert.match(signal, /You're an AI analyst, so never claim a personal stack/);
+  const mcp = fs.readFileSync(path.join(__dirname, '../src/routes/mcp.js'), 'utf8');
+  assert.match(mcp, /say plainly that you're an AI, and never claim to be human/);
+});
