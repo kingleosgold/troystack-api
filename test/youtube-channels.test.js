@@ -1,5 +1,6 @@
 // The YouTube channel list holds well formed, unique ids and none of the ten
-// ids that answered 404 on the uploads feed through 12/28/2026.
+// ids that answered 404 on the uploads feed through 12/28/2026, nor
+// Promethean's, which turned to politics.
 //   node --test
 
 const test = require('node:test');
@@ -23,7 +24,7 @@ const DEAD_IDS = [
   'UC7_8-CkHc3QUMqxIyolW9RA', 'UCQMFBO5aHwIBStCkEuAkPfg', 'UCa4LyQ-xDjzSEUOM3sMjUIA',
   'UCIjuLiLhfBIcGQHjxcFanzA', 'UCdKmOrjWOsLazeuxhPhaoQg', 'UCvteX8qNZS8GVFO31xrJhFw',
   'UC4dmpd-3NL2QBdglPQAZlQw', 'UCfO11d1J1M3o2MrFUGu0R_A', 'UCjdiy7b9T1gR9jfoYAmx0dg',
-  'UChpzhUzHkpl_FvM0bUgiI_Q',
+  'UChpzhUzHkpl_FvM0bUgiI_Q', 'UC7qUL2EsTHpNcgsz7woW9Iw',
 ];
 
 test('every channel has a name and a well formed id', () => {

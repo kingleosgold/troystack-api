@@ -1254,7 +1254,7 @@ When xAI publishes TTS/STT (or we swap to any other vendor), the change is: upda
 - **Purpose:** Monitor YouTube, X (Twitter), and Reddit for precious metals community discussions. Extract claims, price targets, sentiment via Gemini Flash. Save to `troy_intelligence` table.
 - **Exports:** `scrapeYouTubeChannels()`, `scrapeTwitterAccounts()`, `scrapeReddit()`, `getTopIntelligence(limit?)`, `YOUTUBE_CHANNELS`, `TWITTER_ACCOUNTS`, `REDDIT_SUBREDDITS`
 - **Dependencies:** axios, supabase, ai-router (Gemini Flash), youtube-transcript, auto-tweet (getClient for Twitter API)
-- **YouTube channels:** Arcadia Economics, Lynette Zang, Mike Maloney, Kitco News, Peter Schiff, Robert Kiyosaki, Wall Street Silver, David Hunter, Andy Schectman, Rick Rule
+- **YouTube channels:** Arcadia Economics, Zang International, Mike Maloney, Kitco News, Peter Schiff, The Rich Dad Channel, Miles Franklin Media, Rule Investment Media, Silver Dragons, Silver Slayer
 - **Twitter accounts:** @DaveHcontrarian, @PeterSchiff, @KingWorldNews, @silverguru22, @GoldTelegraph, @WallStreetSilv, @RobertKiyosaki, @KeithNeumeyer, @SchiffGold, @SilverSqueeze
 - **Reddit subreddits:** WallStreetSilver, Gold, Silverbugs, PreciousMetals
 - **Dedup:** by `source_url` in `troy_intelligence` table
