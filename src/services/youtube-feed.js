@@ -1,6 +1,6 @@
 // Latest uploads for a channel from YouTube's public Atom feed. The feed is
-// free, where search.list costs 100 quota units a call, and at 14 channels
-// every 4 hours that would spend 8,400 of a key's 10,000 daily units.
+// free, where search.list costs 100 quota units a call, and at 11 channels
+// every 4 hours that would spend 6,600 of a key's 10,000 daily units.
 
 const axios = require('axios');
 const { XMLParser } = require('fast-xml-parser');

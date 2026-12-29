@@ -20,18 +20,19 @@ const { fetchLatestVideos, isRateLimited } = require('./youtube-feed');
 // CHANNEL / ACCOUNT / SUBREDDIT LISTS
 // ============================================
 
+// Each id was checked against its channel page and answers 200 on the
+// uploads feed as of 12/29/2026. Wall Street Silver and The Asian Guy are
+// gone since no channel of theirs could be confirmed, and The Metals
+// Insights' feed has no uploads.
 const YOUTUBE_CHANNELS = [
-  { name: 'Arcadia Economics', id: 'UC7_8-CkHc3QUMqxIyolW9RA' },
-  { name: 'Lynette Zang', id: 'UCQMFBO5aHwIBStCkEuAkPfg' },
+  { name: 'Arcadia Economics', id: 'UC0xbkSGGxkI4AVp0BQRjnAA' },
+  { name: 'Lynette Zang', id: 'UCvONE8y1nZarMAnZM-2ojfA' },
   { name: 'Mike Maloney', id: 'UCThv5tYUVaG4ZPA3p6EXZbQ' },
-  { name: 'Kitco News', id: 'UCa4LyQ-xDjzSEUOM3sMjUIA' },
-  { name: 'Peter Schiff', id: 'UCIjuLiLhfBIcGQHjxcFanzA' },
-  { name: 'Robert Kiyosaki', id: 'UCdKmOrjWOsLazeuxhPhaoQg' },
-  { name: 'Wall Street Silver', id: 'UCvteX8qNZS8GVFO31xrJhFw' },
-  { name: 'Andy Schectman', id: 'UC4dmpd-3NL2QBdglPQAZlQw' },
-  { name: 'Rick Rule', id: 'UCfO11d1J1M3o2MrFUGu0R_A' },
-  { name: 'The Asian Guy', id: 'UCjdiy7b9T1gR9jfoYAmx0dg' },
-  { name: 'The Metals Insights', id: 'UChpzhUzHkpl_FvM0bUgiI_Q' },
+  { name: 'Kitco News', id: 'UC9ijza42jVR3T6b8bColgvg' },
+  { name: 'Peter Schiff', id: 'UCIjuLiLHdFxYtFmWlbTGQRQ' },
+  { name: 'Robert Kiyosaki', id: 'UCuifm5ns5SRG8LZJ6gCfKyw' },
+  { name: 'Andy Schectman', id: 'UC_EzgYSqu4a6-Po65FxAoKg' },
+  { name: 'Rick Rule', id: 'UCLReD7YczIpNz-gDIVF1hdQ' },
   { name: 'Silver Dragons', id: 'UCucqfNRyBkieAop_LDUqHEg' },
   { name: 'Silver Slayer', id: 'UCHSk08tGQasDxb-PpYPowVg' },
   { name: 'Promethean Action', id: 'UC7qUL2EsTHpNcgsz7woW9Iw' },
