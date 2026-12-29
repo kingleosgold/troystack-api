@@ -20,21 +20,22 @@ const { fetchLatestVideos, isRateLimited } = require('./youtube-feed');
 // CHANNEL / ACCOUNT / SUBREDDIT LISTS
 // ============================================
 
+// Each id answered 200 on the uploads feed with recent metals or markets
+// uploads on 12/29/2026. Wall Street Silver and The Asian Guy are gone since
+// no channel of theirs could be confirmed. The Metals Insights' feed has no
+// uploads, and Promethean's channel turned to politics. Company channels
+// carry the channel's own name, since guests speak on them too.
 const YOUTUBE_CHANNELS = [
-  { name: 'Arcadia Economics', id: 'UC7_8-CkHc3QUMqxIyolW9RA' },
-  { name: 'Lynette Zang', id: 'UCQMFBO5aHwIBStCkEuAkPfg' },
+  { name: 'Arcadia Economics', id: 'UC0xbkSGGxkI4AVp0BQRjnAA' },
+  { name: 'Zang International', id: 'UCvONE8y1nZarMAnZM-2ojfA' },
   { name: 'Mike Maloney', id: 'UCThv5tYUVaG4ZPA3p6EXZbQ' },
-  { name: 'Kitco News', id: 'UCa4LyQ-xDjzSEUOM3sMjUIA' },
-  { name: 'Peter Schiff', id: 'UCIjuLiLhfBIcGQHjxcFanzA' },
-  { name: 'Robert Kiyosaki', id: 'UCdKmOrjWOsLazeuxhPhaoQg' },
-  { name: 'Wall Street Silver', id: 'UCvteX8qNZS8GVFO31xrJhFw' },
-  { name: 'Andy Schectman', id: 'UC4dmpd-3NL2QBdglPQAZlQw' },
-  { name: 'Rick Rule', id: 'UCfO11d1J1M3o2MrFUGu0R_A' },
-  { name: 'The Asian Guy', id: 'UCjdiy7b9T1gR9jfoYAmx0dg' },
-  { name: 'The Metals Insights', id: 'UChpzhUzHkpl_FvM0bUgiI_Q' },
+  { name: 'Kitco News', id: 'UC9ijza42jVR3T6b8bColgvg' },
+  { name: 'Peter Schiff', id: 'UCIjuLiLHdFxYtFmWlbTGQRQ' },
+  { name: 'The Rich Dad Channel', id: 'UCuifm5ns5SRG8LZJ6gCfKyw' },
+  { name: 'Miles Franklin Media', id: 'UC_EzgYSqu4a6-Po65FxAoKg' },
+  { name: 'Rule Investment Media', id: 'UCLReD7YczIpNz-gDIVF1hdQ' },
   { name: 'Silver Dragons', id: 'UCucqfNRyBkieAop_LDUqHEg' },
   { name: 'Silver Slayer', id: 'UCHSk08tGQasDxb-PpYPowVg' },
-  { name: 'Promethean Action', id: 'UC7qUL2EsTHpNcgsz7woW9Iw' },
 ];
 
 const TWITTER_ACCOUNTS = [

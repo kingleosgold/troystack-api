@@ -32,7 +32,7 @@ module.exports = [
     id: 'intelligence_youtube_status',
     category: 'intelligence',
     label: 'YouTube Intelligence',
-    // The scraper runs every 4 hours over 14 channels. Many videos have no
+    // The scraper runs every 4 hours over 10 channels. Many videos have no
     // transcript, so a quiet day is a warning and three quiet days are red.
     async run() {
       const { data, error } = await supabase.from('troy_intelligence')
